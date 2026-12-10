@@ -578,11 +578,13 @@ impl Render for IncomingCallWindowView {
 
         let mut stack = div()
             .size_full()
+            .font_family(crate::ui::theme::UI_FONT_FAMILY)
             .bg(gpui::transparent_black())
             .flex()
             .flex_col()
             .items_start()
             .child(card);
+        stack.text_style().font_fallbacks = Some(crate::ui::theme::emoji_font_fallbacks());
 
         // Popover Từ chối & gửi tin nhắn nhanh tách riêng bên dưới thẻ chính,
         // trượt & mờ mượt 120Hz (thẻ chính giữ nguyên kích thước, không khựng/nhảy bố cục).

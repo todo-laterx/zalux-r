@@ -505,19 +505,7 @@ impl Render for RootShell {
 
         let pal = theme::palette(&theme_name);
 
-        // Ưu tiên tuyệt đối bộ font màu `sbix` "Zalo Emoji" tổng hợp từ sprite Zalo
-        // (mọi emoji gõ nhanh `:D`, `:)`, `:))` trong ô nhập dưới đều lên đúng bộ Zalo).
-        let emoji_fallbacks = gpui::FontFallbacks::from_fonts(vec![
-            "Zalo Emoji".into(),
-            "Segoe UI Emoji".into(),
-            "Twemoji".into(),
-            "Twitter Color Emoji".into(),
-            "Apple Color Emoji".into(),
-            "Noto Emoji".into(),
-            "Noto Sans Symbols 2".into(),
-            "Noto Sans Symbols".into(),
-            "Symbola".into(),
-        ]);
+        let emoji_fallbacks = theme::emoji_font_fallbacks();
 
         if !logged_in {
             let mut login_root = div()
@@ -526,6 +514,7 @@ impl Render for RootShell {
                 .on_key_down(cx.listener(Self::on_key_down))
                 .relative()
                 .size_full()
+                .font_family(theme::UI_FONT_FAMILY)
                 .bg(pal.bg)
                 .text_color(pal.text)
                 .child(login::render_login(&self.store, window, cx))
@@ -578,6 +567,7 @@ impl Render for RootShell {
             .flex_col()
             .size_full()
             .overflow_hidden()
+            .font_family(theme::UI_FONT_FAMILY)
             .bg(pal.bg)
             .text_color(pal.text);
         root.text_style().font_fallbacks = Some(emoji_fallbacks);

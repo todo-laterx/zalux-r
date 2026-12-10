@@ -355,6 +355,13 @@ fn main() {
         .run(move |cx: &mut App| {
         gpui_component::init(cx);
 
+        // Register bundled Cabin static TTF faces (400..=700, regular & italic) across all platforms.
+        if let Err(err) = cx.text_system().add_fonts(ui::theme::bundled_ui_fonts()) {
+            tracing::warn!("[ui-font] failed to register bundled Cabin font family: {err:?}");
+        } else {
+            tracing::info!("[ui-font] registered bundled Cabin font family (8 faces)");
+        }
+
         // Nạp bộ font màu `sbix` "Zalo Emoji" tổng hợp trực tiếp từ sprite Zalo để mọi ô nhập
         // (`composer` gõ `:D`, `:)`, `:))`…) và text thuần hiển thị 100% đúng bộ emoji Zalo.
         if let Some(font_bytes) = system::zalo_emoji_font::ensure_zalo_emoji_font_bytes() {

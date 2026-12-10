@@ -2574,12 +2574,14 @@ impl Render for ActiveCallWindowView {
         let mut root = div()
             .relative()
             .size_full()
+            .font_family(crate::ui::theme::UI_FONT_FAMILY)
             .bg(hex(0x080e1a))
             .flex()
             .flex_col()
             .child(self.render_top_bar(lang, window, cx))
             .child(center)
             .child(self.render_dock(lang, cx));
+        root.text_style().font_fallbacks = Some(crate::ui::theme::emoji_font_fallbacks());
 
         if self.show_devices {
             root = root.child(self.render_devices_popover(lang, cx));

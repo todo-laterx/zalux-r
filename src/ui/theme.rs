@@ -3,12 +3,47 @@
 //! Hỗ trợ đầy đủ 2 bảng màu **Obsidian Dark** và **Light**, chuyển đổi tức thì
 //! cùng với đồng bộ `gpui_component::ThemeMode`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use gpui::{App, Hsla, Window, WindowAppearance};
+use gpui::{App, FontFallbacks, Hsla, Window, WindowAppearance};
 use gpui_component::{Theme, ThemeMode};
 
+/// Primary bundled UI font family used across every window and component.
+pub const UI_FONT_FAMILY: &str = "Cabin";
+
 static SYSTEM_LIGHT_APPEARANCE: AtomicBool = AtomicBool::new(false);
+// 0 = unsynced, 1 = dark, 2 = light
+static SYNCED_THEME_STATE: AtomicU8 = AtomicU8::new(0);
+
+/// Return all 8 static Cabin TTF faces (weights 400..=700, regular & italic) for GPUI registration.
+pub fn bundled_ui_fonts() -> Vec<Cow<'static, [u8]>> {
+    vec![
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Cabin-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Cabin-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Cabin-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Cabin-Bold.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Cabin-Italic.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Cabin-MediumItalic.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Cabin-SemiBoldItalic.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Cabin-BoldItalic.ttf")),
+    ]
+}
+
+/// Shared emoji & symbol fallback chain prioritizing the synthesized Zalo Emoji `sbix` font.
+pub fn emoji_font_fallbacks() -> FontFallbacks {
+    FontFallbacks::from_fonts(vec![
+        "Zalo Emoji".into(),
+        "Segoe UI Emoji".into(),
+        "Twemoji".into(),
+        "Twitter Color Emoji".into(),
+        "Apple Color Emoji".into(),
+        "Noto Emoji".into(),
+        "Noto Sans Symbols 2".into(),
+        "Noto Sans Symbols".into(),
+        "Symbola".into(),
+    ])
+}
 
 /// Update the cached OS appearance so `"system"` theme resolves dynamically to light or dark.
 pub fn sync_window_appearance(appearance: WindowAppearance) -> bool {
@@ -197,25 +232,88 @@ pub fn sync_gpui_component_theme(theme: &str, window: Option<&mut Window>, cx: &
     if let Some(win) = window.as_deref() {
         sync_window_appearance(win.appearance());
     }
-    let target = if is_light_theme(theme) {
+    let light = is_light_theme(theme);
+    let target = if light {
         ThemeMode::Light
     } else {
         ThemeMode::Dark
     };
-    let needs_change = cx
+    let target_tag: u8 = if light { 2 } else { 1 };
+    let mode_changed = cx
         .try_global::<Theme>()
         .map(|t| t.mode != target)
         .unwrap_or(true);
-    if needs_change {
+    if mode_changed {
         Theme::change(target, window, cx);
     }
-    #[cfg(target_os = "linux")]
-    if cx.has_global::<Theme>() {
-        let th = gpui_component::Theme::global_mut(cx);
-        if th.font_family.as_ref() != "Inter" {
-            th.font_family = "Inter".into();
-        }
+    if cx.has_global::<Theme>()
+        && (mode_changed
+            || SYNCED_THEME_STATE.load(Ordering::Relaxed) != target_tag
+            || Theme::global(cx).font_family.as_ref() != UI_FONT_FAMILY)
+    {
+        let pal = if light {
+            light_palette()
+        } else {
+            dark_palette()
+        };
+        Theme::update(cx, |th| {
+            th.font_family = UI_FONT_FAMILY.into();
+            apply_component_palette(th, pal);
+        });
+        SYNCED_THEME_STATE.store(target_tag, Ordering::Relaxed);
     }
+}
+
+fn apply_component_palette(th: &mut Theme, pal: Palette) {
+    let c = &mut th.colors;
+    c.background = pal.bg;
+    c.foreground = pal.text;
+    c.border = pal.border;
+    c.input = pal.border_strong;
+    c.ring = pal.accent;
+    c.caret = pal.accent_fg;
+    c.selection = pal.accent_soft;
+    c.accent = pal.surface3;
+    c.accent_foreground = pal.text;
+    c.muted = pal.surface2;
+    c.muted_foreground = pal.muted;
+    c.popover = pal.surface;
+    c.popover_foreground = pal.text;
+    c.primary = pal.accent;
+    c.primary_hover = pal.accent2;
+    c.primary_active = pal.accent;
+    c.primary_foreground = pal.accent_ink;
+    c.secondary = pal.surface2;
+    c.secondary_hover = pal.surface3;
+    c.secondary_active = pal.surface3;
+    c.secondary_foreground = pal.text2;
+    c.danger = pal.danger;
+    c.danger_hover = pal.danger;
+    c.danger_active = pal.danger;
+    c.danger_foreground = pal.accent_ink;
+    c.link = pal.accent_fg;
+    c.link_hover = pal.accent2;
+    c.link_active = pal.accent;
+    c.list = pal.bg2;
+    c.list_hover = pal.hover_subtle;
+    c.list_active = pal.accent_soft;
+    c.list_active_border = pal.accent;
+    c.sidebar = pal.bg2;
+    c.sidebar_foreground = pal.text;
+    c.sidebar_border = pal.border;
+    c.sidebar_accent = pal.surface2;
+    c.sidebar_accent_foreground = pal.text;
+    c.scrollbar = gpui::transparent_black();
+    c.scrollbar_thumb = if pal.is_dark {
+        hexa(0x94a3b8, 0.28)
+    } else {
+        hexa(0x0f172a, 0.22)
+    };
+    c.scrollbar_thumb_hover = if pal.is_dark {
+        hexa(0xb8c5d9, 0.44)
+    } else {
+        hexa(0x0f172a, 0.38)
+    };
 }
 
 #[cfg(test)]
@@ -258,5 +356,16 @@ mod tests {
         sync_window_appearance(WindowAppearance::Dark);
         assert!(!is_light_theme("system"));
         assert!(palette("system").is_dark);
+    }
+
+    #[test]
+    fn bundled_cabin_fonts_are_valid_ttf_faces() {
+        assert_eq!(UI_FONT_FAMILY, "Cabin");
+        let fonts = bundled_ui_fonts();
+        assert_eq!(fonts.len(), 8);
+        for data in fonts {
+            assert!(data.len() > 32_768);
+            assert!(data.starts_with(&[0x00, 0x01, 0x00, 0x00]));
+        }
     }
 }

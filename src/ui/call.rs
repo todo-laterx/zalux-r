@@ -1199,10 +1199,11 @@ impl GroupCallPickModalView {
 
 impl Render for GroupCallPickModalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, lang, theme, info, my_uid) = {
+        let (open, pick_video, lang, theme, info, my_uid) = {
             let s = self.store.read(cx);
             (
                 s.group_call_pick_open,
+                s.group_call_pick_video,
                 s.lang(),
                 s.shell_settings.theme.clone(),
                 s.group_info.clone(),
@@ -1219,7 +1220,7 @@ impl Render for GroupCallPickModalView {
             self.was_open = true;
             self.auto_selected_gid.clear();
             self.selected.clear();
-            self.video_mode = true;
+            self.video_mode = pick_video;
             self.search_input
                 .update(cx, |st, cx| st.set_value("", window, cx));
         }

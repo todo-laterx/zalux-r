@@ -21,6 +21,17 @@ pub const GROUP_INFO_CACHE_CAP: usize = 64;
 pub const POLL_CACHE_CAP: usize = 256;
 pub const NOTIFS_READ_IDS_CAP: usize = 2048;
 
+/// Metadata for an ongoing group call that the user left or declined and can rejoin.
+#[derive(Clone, Debug)]
+pub struct RejoinableGroupCall {
+    pub call_id: String,
+    pub conv_id: String,
+    pub host_id: String,
+    pub name: String,
+    pub avatar: String,
+    pub video: bool,
+}
+
 pub struct AppStore {
     // --- Đăng nhập / Phiên ---
     pub session_gen: u64,
@@ -78,6 +89,7 @@ pub struct AppStore {
     pub composer_fmt: ComposerFmt,
     pub rich_styles_json: Option<Value>,
     pub typing_until: u64,
+    pub typing_sender_uid: String,
 
     // --- Panel Thông tin & Popup Nhóm/Người ---
     pub show_info: bool,
@@ -86,6 +98,8 @@ pub struct AppStore {
     pub group_popup_members: bool,
     pub group_call_invite_open: bool,
     pub group_call_pick_open: bool,
+    pub group_call_pick_video: bool,
+    pub rejoinable_group_calls: HashMap<String, RejoinableGroupCall>,
     pub poll_detail_edit: bool,
     pub info_tab: usize,
     pub media: api::Media,
@@ -309,12 +323,15 @@ impl AppStore {
             composer_fmt: ComposerFmt::default(),
             rich_styles_json: None,
             typing_until: 0,
+            typing_sender_uid: String::new(),
             show_info: false,
             group_popup_open: false,
             group_popup_settings: false,
             group_popup_members: false,
             group_call_invite_open: false,
             group_call_pick_open: false,
+            group_call_pick_video: true,
+            rejoinable_group_calls: HashMap::new(),
             poll_detail_edit: false,
             info_tab: 0,
             media: api::Media::default(),
@@ -572,11 +589,13 @@ impl AppStore {
         self.composer_fmt.clear();
         self.rich_styles_json = None;
         self.typing_until = 0;
+        self.typing_sender_uid.clear();
         self.reply_to = None;
 
         self.chat_menu = false;
         self.call_state = None;
         self.group_call = None;
+        self.rejoinable_group_calls.clear();
         self.msg_menu = None;
         self.menu_more = false;
         self.thread_menu = None;

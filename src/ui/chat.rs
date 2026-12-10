@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnimationExt as _, AnyElement, App, Context, ElementId, Entity, Focusable, FollowMode,
-    FontWeight, ImageSource, ListAlignment, ListOffset, ListScrollEvent, ListState, MouseButton,
-    ObjectFit, Render, SharedString, Subscription, Window, div, img, list, px,
+    AnimationExt as _, AnyElement, App, Context, ElementId, Entity, ExternalPaths, Focusable,
+    FollowMode, FontWeight, ImageSource, ListAlignment, ListOffset, ListScrollEvent, ListState,
+    MouseButton, ObjectFit, Render, SharedString, Subscription, Window, div, img, list, px,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -309,6 +309,7 @@ impl ChatPaneView {
             pinned_index,
             select_mode,
             typing,
+            typing_sender_name,
             upload_pair,
             unread_below,
             at_bottom_store,
@@ -321,6 +322,22 @@ impl ChatPaneView {
             let th = s.active_thread().cloned();
             let tid = s.active.clone();
             let typing = s.typing_until > now_ms() as u64;
+            let typing_sender_name = if typing && !s.typing_sender_uid.is_empty() {
+                s.group_info
+                    .members
+                    .iter()
+                    .find(|m| m.uid == s.typing_sender_uid && !m.name.is_empty())
+                    .map(|m| m.name.clone())
+                    .or_else(|| {
+                        s.friends
+                            .iter()
+                            .find(|f| f.uid == s.typing_sender_uid && !f.name.is_empty())
+                            .map(|f| f.name.clone())
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let member_total = {
                 let th_m = th.as_ref().map(|x| x.member).unwrap_or(0);
                 let gi_m = if tid.as_deref() == Some(s.group_info.id.as_str()) {
@@ -352,6 +369,7 @@ impl ChatPaneView {
                 s.pinned_index,
                 s.select_mode,
                 typing,
+                typing_sender_name,
                 active_upload(s),
                 s.unread_below,
                 s.at_bottom,
@@ -777,13 +795,21 @@ impl ChatPaneView {
             );
         }
 
-        // Chỉ báo đối phương đang soạn tin nổi tuyệt đối ngay trên ô nhập — KHÔNG tạo lớp nền đẩy tin nhắn lên.
+        // Floating typing indicator right above the composer without shifting message layout.
         if typing {
-            let typing_title = active_thread
-                .as_ref()
-                .map(|x| x.name.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_default();
+            let typing_title = if is_group {
+                if !typing_sender_name.is_empty() {
+                    typing_sender_name
+                } else {
+                    t(lang, "Ai đó", "Someone").to_string()
+                }
+            } else {
+                active_thread
+                    .as_ref()
+                    .map(|x| x.name.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default()
+            };
             if !typing_title.is_empty() {
                 let typing_text = if lang.is_en() {
                     format!("{typing_title} is typing")
@@ -884,7 +910,8 @@ impl ChatPaneView {
             composer
         };
 
-        // 7. Root ChatPane + Dropdown ChatMenu phủ góc trên phải
+        // 7. Root ChatPane + whole-pane ExternalPaths drag-and-drop + ChatMenu dropdown
+        let st_drop_pane = self.store.clone();
         let mut root = div()
             .id("chat-pane")
             .relative()
@@ -894,6 +921,20 @@ impl ChatPaneView {
             .bg(pal.chat_bg)
             .flex()
             .flex_col()
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_2().border_color(pal.accent)
+            })
+            .on_drop::<ExternalPaths>(move |paths, _window, cx| {
+                let list: Vec<String> = paths
+                    .paths()
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !list.is_empty() {
+                    chat_actions::queue_pending_files(st_drop_pane.clone(), list, cx);
+                }
+            })
             .child(header)
             .when_some(search_bar, |el, bar| el.child(bar))
             .when_some(pinned_bar, |el, bar| el.child(bar))
@@ -1147,7 +1188,87 @@ impl ChatPaneView {
             },
         ));
 
-        // 2. Gọi thoại & Gọi video (OA disabled; Group chỉ hiện Gọi video nhóm như `main`)
+        // Ongoing rejoinable group call chip in header
+        let rejoin_call = if is_group {
+            let s = self.store.read(cx);
+            if s.group_call.is_none() {
+                s.rejoinable_group_calls.get(tid).cloned()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(rc) = rejoin_call {
+            let st_rejoin = self.store.clone();
+            actions = actions.child(
+                div()
+                    .id("chat-hdr-rejoin-call")
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded_full()
+                    .bg(hexa(0x45b87b, 0.16))
+                    .border_1()
+                    .border_color(hexa(0x45b87b, 0.36))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hexa(0x45b87b, 0.26)))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t(
+                            lang,
+                            "Tham gia lại cuộc gọi nhóm đang diễn ra",
+                            "Rejoin ongoing group call",
+                        ))
+                        .build(window, cx)
+                    })
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        call_actions::group_rejoin_call(
+                            st_rejoin.clone(),
+                            rc.call_id.clone(),
+                            rc.conv_id.clone(),
+                            rc.host_id.clone(),
+                            rc.name.clone(),
+                            rc.avatar.clone(),
+                            rc.video,
+                            cx,
+                        );
+                    })
+                    .child(icon(IconKind::Phone, 13.0, pal.green))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.green)
+                            .child(t(lang, "Tham gia lại", "Rejoin")),
+                    ),
+            );
+        }
+
+        // Add member shortcut for group conversations
+        if is_group {
+            let st_inv = self.store.clone();
+            actions = actions.child(header_action_btn(
+                "chat-hdr-add-member",
+                t(lang, "Thêm thành viên vào nhóm", "Add members to group"),
+                IconKind::UserPlus,
+                16.0,
+                false,
+                pal,
+                move |cx| {
+                    st_inv.update(cx, |s, cx| {
+                        s.close_popovers();
+                        s.invite_group_open = true;
+                        cx.notify();
+                    });
+                    social_actions::load_contacts_now(st_inv.clone(), cx);
+                },
+            ));
+        }
+
+        // 2. Voice call & Video call (both 1-1 and Group; OA & My Cloud disabled)
         if is_oa || is_cloud {
             actions = actions
                 .child(
@@ -1181,20 +1302,22 @@ impl ChatPaneView {
                         .child(icon(IconKind::Video, 16.0, pal.muted)),
                 );
         } else {
-            if !is_group {
-                let st_phone = self.store.clone();
-                actions = actions.child(header_action_btn(
-                    "chat-hdr-call-audio",
-                    t(lang, "Gọi thoại", "Voice call"),
-                    IconKind::Phone,
-                    16.0,
-                    false,
-                    pal,
-                    move |cx| {
-                        call_actions::start_call(st_phone.clone(), false, cx);
-                    },
-                ));
-            }
+            let st_phone = self.store.clone();
+            actions = actions.child(header_action_btn(
+                "chat-hdr-call-audio",
+                if is_group {
+                    t(lang, "Gọi thoại nhóm", "Group voice call")
+                } else {
+                    t(lang, "Gọi thoại", "Voice call")
+                },
+                IconKind::Phone,
+                16.0,
+                false,
+                pal,
+                move |cx| {
+                    call_actions::start_call(st_phone.clone(), false, cx);
+                },
+            ));
 
             let st_video = self.store.clone();
             actions = actions.child(header_action_btn(
@@ -1396,7 +1519,7 @@ impl ChatPaneView {
             let mut list_box = div()
                 .id("chat-search-hits-list")
                 .w_full()
-                .max_h(px(230.0))
+                .max_h(px(280.0))
                 .overflow_y_scroll()
                 .bg(pal.surface)
                 .border_b_1()
@@ -1407,7 +1530,7 @@ impl ChatPaneView {
                 .flex_col()
                 .gap(px(4.0));
 
-            for (hi, h) in hits.iter().take(8).enumerate() {
+            for (hi, h) in hits.iter().enumerate() {
                 let mid = h.msg_id.clone();
                 let cid = h.cli_id.clone();
                 let ts = h.ts;

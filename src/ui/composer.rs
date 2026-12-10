@@ -30,9 +30,10 @@ use gpui_component::input::{
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
-use crate::app::{AppEvent, AppStore, chat_actions, media_actions, spawn_bg};
+use crate::app::{AppEvent, AppStore, chat_actions, media_actions, social_actions, spawn_bg};
 use crate::emoji_shortcode;
 use crate::i18n::{Lang, t};
+use crate::system::window_state::QuickMessageItem;
 use crate::ui::common::{
     render_async_img, render_avatar, render_inline_preview_text, request_emoji_for_store,
 };
@@ -112,6 +113,15 @@ pub fn trailing_mention_query(draft: &str) -> Option<(usize, &str)> {
         return None;
     }
     Some((at, q))
+}
+
+/// Extract a leading `/shortcut` query when the user triggers quick messages.
+pub fn leading_quick_message_query(draft: &str) -> Option<&str> {
+    let rest = draft.strip_prefix('/')?;
+    if rest.contains('\n') || rest.chars().count() > 32 {
+        return None;
+    }
+    Some(rest)
 }
 
 /// Trích đoạn `:query` ở cuối `draft` khi người dùng đang gõ mã emoji shortcode (vd `:gri`, `:fire`, `:h`).
@@ -1021,6 +1031,29 @@ impl ComposerView {
         let ctrl = mods.control || mods.platform;
         let key = ev.keystroke.key.as_str();
 
+        if key.eq_ignore_ascii_case("tab") && !ctrl && !mods.alt && !mods.shift {
+            let first_quick = {
+                let s = self.store.read(cx);
+                leading_quick_message_query(&s.draft).and_then(|q| {
+                    let ql = q.trim().to_lowercase();
+                    s.shell_settings
+                        .quick_messages
+                        .iter()
+                        .find(|item| {
+                            ql.is_empty()
+                                || item.shortcut.to_lowercase().contains(&ql)
+                                || item.text.to_lowercase().contains(&ql)
+                        })
+                        .map(|item| item.text.clone())
+                })
+            };
+            if let Some(replacement) = first_quick {
+                self.set_draft_and_focus(replacement, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         if key.eq_ignore_ascii_case("escape") {
             let picker_open = self.store.read(cx).sticker_open;
             if picker_open {
@@ -1035,6 +1068,11 @@ impl ComposerView {
                 self.emoji_suggest_start = None;
                 self.emoji_suggestions.clear();
                 cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if leading_quick_message_query(&self.store.read(cx).draft).is_some() {
+                self.set_draft_and_focus(String::new(), window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -1314,6 +1352,7 @@ impl ComposerView {
         &self,
         draft: &str,
         at_pos: usize,
+        include_all: bool,
         members: &[api::GroupMember],
         lang: Lang,
         pal: Palette,
@@ -1338,6 +1377,63 @@ impl ComposerView {
                     .pb(px(3.0))
                     .child(t(lang, "Nhắc thành viên", "Mention member")),
             );
+
+        if include_all {
+            let all_draft = format!("{base}@All ");
+            list = list.child(
+                div()
+                    .id("mn-all")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.set_draft_and_focus(all_draft.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(24.0))
+                            .rounded_full()
+                            .bg(pal.accent_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(icon(IconKind::Users, 13.5, pal.accent_fg)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_fg)
+                                    .child("@All"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(t(
+                                        lang,
+                                        "Báo cho mọi người trong nhóm",
+                                        "Notify everyone in group",
+                                    )),
+                            ),
+                    ),
+            );
+        }
 
         for (idx, m) in members.iter().enumerate() {
             let mname = m.name.clone();
@@ -1390,6 +1486,125 @@ impl ComposerView {
                 );
             }
             list = list.child(row);
+        }
+
+        list.into_any_element()
+    }
+
+    fn render_quick_msg_popup(
+        &self,
+        items: &[QuickMessageItem],
+        lang: Lang,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let st_manage = self.store.clone();
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(10.0))
+            .bg(pal.glass)
+            .border_1()
+            .border_color(pal.border_strong)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pb(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child(t(
+                                lang,
+                                "Tin nhắn nhanh (Tab để chọn)",
+                                "Quick messages (Tab to insert)",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("qm-manage-btn")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.accent_fg)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.accent_soft))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_manage.update(cx, |s, cx| {
+                                    s.close_popovers();
+                                    s.settings_target_tab = Some(3);
+                                    s.settings_open = true;
+                                    cx.notify();
+                                });
+                            })
+                            .child(t(lang, "Quản lý", "Manage")),
+                    ),
+            );
+
+        if items.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(pal.muted)
+                    .child(t(
+                        lang,
+                        "Không có tin nhắn nhanh khớp từ khoá",
+                        "No matching quick messages",
+                    )),
+            );
+        } else {
+            for (idx, item) in items.iter().take(6).enumerate() {
+                let replacement = item.text.clone();
+                let shortcut_lbl = format!("/{}", item.shortcut);
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("qm-item-{idx}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.set_draft_and_focus(replacement.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(pal.accent_soft)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent_fg)
+                                .flex_shrink_0()
+                                .child(shortcut_lbl),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .text_color(pal.text)
+                                .truncate()
+                                .child(item.text.clone()),
+                        ),
+                );
+            }
         }
 
         list.into_any_element()
@@ -1949,6 +2164,8 @@ impl ComposerView {
         picker_open: bool,
         pick_tab: usize,
         fmt_open: bool,
+        quick_open: bool,
+        is_group: bool,
         send_on_enter: bool,
         lang: Lang,
         pal: Palette,
@@ -1994,6 +2211,9 @@ impl ComposerView {
 
         let store_img = self.store.clone();
         let store_file = self.store.clone();
+        let store_rem = self.store.clone();
+        let store_poll = self.store.clone();
+        let store_todo = self.store.clone();
 
         let kbd_hint = if send_on_enter {
             t(
@@ -2162,6 +2382,103 @@ impl ComposerView {
                     }))
                     .child("Aa"),
             )
+            // 5. Quick messages (`/`)
+            .child(
+                div()
+                    .id("tool-quick-msg")
+                    .h(px(30.0))
+                    .px(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(if quick_open {
+                        pal.accent_soft
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .when(quick_open, |el| {
+                        el.border_1().border_color(hexa(0x3d82e0, 0.32))
+                    })
+                    .text_color(if quick_open { pal.accent_fg } else { pal.muted })
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::BOLD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(if quick_open {
+                            pal.accent_soft
+                        } else {
+                            pal.hover_subtle
+                        })
+                    })
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t(lang, "Tin nhắn nhanh (gõ /)", "Quick messages (type /)"))
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        let cur = this.store.read(cx).draft.clone();
+                        let next = if cur.starts_with('/') {
+                            String::new()
+                        } else {
+                            "/".to_string()
+                        };
+                        this.set_draft_and_focus(next, window, cx);
+                    }))
+                    .child("/"),
+            )
+            // 6. Create reminder (opens Info panel -> Reminders)
+            .child(tool_btn(
+                "tool-reminder",
+                t(lang, "Tạo nhắc hẹn", "Create reminder"),
+                IconKind::Clock,
+                false,
+                Box::new(move |_, cx| {
+                    store_rem.update(cx, |s, cx| {
+                        s.close_popovers();
+                        s.show_info = true;
+                        s.info_tab = 2;
+                        s.info_drawer_gen = s.info_drawer_gen.wrapping_add(1);
+                        cx.notify();
+                    });
+                }),
+            ))
+            // 7. Create poll (groups only)
+            .when(is_group, |el| {
+                el.child(tool_btn(
+                    "tool-poll",
+                    t(lang, "Tạo bình chọn", "Create poll"),
+                    IconKind::Poll,
+                    false,
+                    Box::new(move |_, cx| {
+                        store_poll.update(cx, |s, cx| {
+                            s.close_popovers();
+                            s.poll_modal_open = true;
+                            cx.notify();
+                        });
+                    }),
+                ))
+            })
+            // 8. Global To-Do board
+            .child(tool_btn(
+                "tool-todo",
+                t(lang, "Giao việc", "To-Do"),
+                IconKind::CheckSquare,
+                false,
+                Box::new(move |_, cx| {
+                    store_todo.update(cx, |s, cx| {
+                        s.close_popovers();
+                        s.rail_tab = 3;
+                        if s.compact_layout {
+                            s.compact_sidebar_open = true;
+                            s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
+                        }
+                        cx.notify();
+                    });
+                    social_actions::load_todos_now(store_todo.clone(), cx);
+                }),
+            ))
             .child(div().flex_1())
             .child(
                 div()
@@ -2191,6 +2508,7 @@ impl Render for ComposerView {
             send_on_enter,
             is_group,
             group_members,
+            quick_messages,
             reply_to,
         ) = {
             let s = self.store.read(cx);
@@ -2208,6 +2526,7 @@ impl Render for ComposerView {
                 s.shell_settings.send_on_enter,
                 grp,
                 s.group_info.members.clone(),
+                s.shell_settings.quick_messages.clone(),
                 s.reply_to.clone(),
             )
         };
@@ -2215,9 +2534,13 @@ impl Render for ComposerView {
         let pal = palette(&theme_name);
         let can_send = !draft.trim().is_empty() || !pending_att.is_empty();
 
-        let mention_ctx: Option<(usize, Vec<api::GroupMember>)> = if is_group {
+        let mention_ctx: Option<(usize, bool, Vec<api::GroupMember>)> = if is_group {
             trailing_mention_query(&draft).and_then(|(at, q)| {
                 let ql = q.to_lowercase();
+                let include_all = ql.is_empty()
+                    || "all".starts_with(&ql)
+                    || "mọi người".contains(&ql)
+                    || "moi nguoi".contains(&ql);
                 let list: Vec<api::GroupMember> = group_members
                     .iter()
                     .filter(|m| !m.name.is_empty())
@@ -2225,15 +2548,30 @@ impl Render for ComposerView {
                     .take(6)
                     .cloned()
                     .collect();
-                if list.is_empty() {
+                if !include_all && list.is_empty() {
                     None
                 } else {
-                    Some((at, list))
+                    Some((at, include_all, list))
                 }
             })
         } else {
             None
         };
+
+        let quick_msg_ctx: Option<Vec<QuickMessageItem>> =
+            leading_quick_message_query(&draft).map(|q| {
+                let ql = q.trim().to_lowercase();
+                quick_messages
+                    .iter()
+                    .filter(|item| {
+                        ql.is_empty()
+                            || item.shortcut.to_lowercase().contains(&ql)
+                            || item.text.to_lowercase().contains(&ql)
+                    })
+                    .cloned()
+                    .collect()
+            });
+        let quick_open = quick_msg_ctx.is_some();
 
         let store_drop = self.store.clone();
         let store_paste = self.store.clone();
@@ -2272,9 +2610,22 @@ impl Render for ComposerView {
             })
             .capture_key_down(cx.listener(Self::handle_capture_key_down));
 
-        // Gợi ý @mention trong nhóm.
-        if let Some((at_pos, members)) = mention_ctx {
-            root = root.child(self.render_mention_popup(&draft, at_pos, &members, lang, pal, cx));
+        // Group @mention popup (including @All)
+        if let Some((at_pos, include_all, members)) = mention_ctx {
+            root = root.child(self.render_mention_popup(
+                &draft,
+                at_pos,
+                include_all,
+                &members,
+                lang,
+                pal,
+                cx,
+            ));
+        }
+
+        // Slash quick-message popup (`/shortcut`)
+        if let Some(items) = quick_msg_ctx {
+            root = root.child(self.render_quick_msg_popup(&items, lang, pal, cx));
         }
 
         // Gợi ý :shortcode: emoji khi đang gõ.
@@ -2359,6 +2710,8 @@ impl Render for ComposerView {
                 picker_open,
                 pick_tab,
                 fmt_open,
+                quick_open,
+                is_group,
                 send_on_enter,
                 lang,
                 pal,

@@ -1143,6 +1143,12 @@ fn handle_group_call_ended(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
     let id = json_id(payload.get("call_id"));
     let mut sync_group_id = json_id(payload.get("conv_id").or_else(|| payload.get("group_id")));
     store.update(cx, |s, cx| {
+        if !id.is_empty() {
+            s.rejoinable_group_calls.retain(|_, c| c.call_id != id);
+        }
+        if !sync_group_id.is_empty() {
+            s.rejoinable_group_calls.remove(&sync_group_id);
+        }
         if let Some(g) = s.group_call.as_ref() {
             if sync_group_id.is_empty() {
                 sync_group_id = g.conv_id.clone();
@@ -1902,8 +1908,14 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
         "typing" => {
             if active {
                 let until = now_ms() as u64 + 9000;
+                let sender_uid = payload
+                    .get("sender_uid")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 store.update(cx, |s, cx| {
                     s.typing_until = until;
+                    s.typing_sender_uid = sender_uid;
                     cx.notify();
                 });
                 let store_t = store.clone();
@@ -1914,6 +1926,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     store_t.update(cx, |s, cx| {
                         if s.typing_until > 0 && s.typing_until <= now_ms() as u64 {
                             s.typing_until = 0;
+                            s.typing_sender_uid.clear();
                             cx.notify();
                         }
                     });
@@ -1925,6 +1938,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             if active && store.read(cx).typing_until > 0 {
                 store.update(cx, |s, cx| {
                     s.typing_until = 0;
+                    s.typing_sender_uid.clear();
                     cx.notify();
                 });
             }

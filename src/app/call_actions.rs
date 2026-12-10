@@ -234,6 +234,19 @@ pub fn group_decline(store: Entity<AppStore>, cx: &mut App) {
     system::notification::close_incoming_call_notification();
     let id = store.update(cx, |s, cx| {
         let g = s.group_call.take()?;
+        if !g.call_id.is_empty() && !g.conv_id.is_empty() {
+            s.rejoinable_group_calls.insert(
+                g.conv_id.clone(),
+                crate::app::store::RejoinableGroupCall {
+                    call_id: g.call_id.clone(),
+                    conv_id: g.conv_id.clone(),
+                    host_id: g.host_id.clone(),
+                    name: g.name.clone(),
+                    avatar: g.avatar.clone(),
+                    video: g.video,
+                },
+            );
+        }
         s.emit_incoming_call_window(cx);
         s.emit_active_call_window(cx);
         cx.notify();
@@ -252,7 +265,21 @@ pub fn group_hangup(store: Entity<AppStore>, cx: &mut App) {
     system::sound::stop_ringtone_loop();
     system::notification::close_incoming_call_notification();
     store.update(cx, |s, cx| {
-        s.group_call = None;
+        if let Some(g) = s.group_call.take() {
+            if !g.call_id.is_empty() && !g.conv_id.is_empty() && g.count > 1 {
+                s.rejoinable_group_calls.insert(
+                    g.conv_id.clone(),
+                    crate::app::store::RejoinableGroupCall {
+                        call_id: g.call_id,
+                        conv_id: g.conv_id,
+                        host_id: g.host_id,
+                        name: g.name,
+                        avatar: g.avatar,
+                        video: g.video,
+                    },
+                );
+            }
+        }
         s.emit_incoming_call_window(cx);
         s.emit_active_call_window(cx);
         cx.notify();
@@ -496,10 +523,11 @@ pub fn group_rejoin_call(
     video: bool,
     cx: &mut App,
 ) {
-    let (logged_in, sess_gen) = {
-        let s = store.read(cx);
+    let (logged_in, sess_gen) = store.update(cx, |s, cx| {
+        s.rejoinable_group_calls.remove(&group_id);
+        cx.notify();
         (s.logged_in, s.session_gen)
-    };
+    });
     if !logged_in {
         return;
     }
@@ -570,6 +598,7 @@ pub fn start_call(store: Entity<AppStore>, video: bool, cx: &mut App) {
         let tid = thread.id.clone();
         let need_info = store.update(cx, |s, cx| {
             s.chat_menu = false;
+            s.group_call_pick_video = video;
             s.group_call_pick_open = true;
             cx.notify();
             s.group_info.members.is_empty() || s.group_info.id != tid

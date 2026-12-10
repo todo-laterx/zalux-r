@@ -1319,8 +1319,15 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             match act_type {
                 "typing" => {
                     let raw = a.get("data").and_then(|x| x.as_str()).unwrap_or("");
-                    if let Some(uid) = extract_quoted(raw, "uid") {
-                        core.emit("chat-event", json!({"type": "typing", "thread_id": uid}));
+                    let gid = extract_quoted(raw, "gid").filter(|s| !s.is_empty());
+                    let uid = extract_quoted(raw, "uid").filter(|s| !s.is_empty());
+                    if let (Some(g), Some(u)) = (gid, uid.as_ref()) {
+                        core.emit(
+                            "chat-event",
+                            json!({"type": "typing", "thread_id": g, "sender_uid": u}),
+                        );
+                    } else if let Some(u) = uid {
+                        core.emit("chat-event", json!({"type": "typing", "thread_id": u}));
                     }
                 }
                 "online_status" => {

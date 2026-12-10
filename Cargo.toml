@@ -46,6 +46,9 @@ notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }
 zbus = { version = "6", default-features = false, features = ["proxy", "default-rt"] }
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "runtime_shaders"] }
+
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16" }
 rfd = "0.17"

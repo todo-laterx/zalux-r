@@ -37,7 +37,8 @@ use gpui::{
     KeyDownEvent, ParentElement, Render, Styled, Subscription, Window,
 };
 
-use crate::app::{chat_actions, AppEvent, AppStore};
+use crate::app::{chat_actions, social_actions, AppEvent, AppStore};
+use crate::i18n::t;
 use crate::system;
 
 /// Ngưỡng thu gọn cột danh sách (sidebar) sang ngăn kéo nổi overlay phủ lên màn hoạt động.
@@ -415,6 +416,164 @@ impl RootShell {
                 cx.stop_propagation();
             }
             let _ = window;
+            return;
+        }
+
+        let alt = event.keystroke.modifiers.alt;
+
+        // Cmd/Ctrl+1..5 switches between primary rail tabs.
+        if ctrl_or_cmd && !shift && !alt {
+            let target_tab = match key {
+                "1" => Some(0usize),
+                "2" => Some(1),
+                "3" => Some(2),
+                "4" => Some(3),
+                "5" => Some(4),
+                _ => None,
+            };
+            if let Some(tab) = target_tab {
+                if self.store.read(cx).logged_in {
+                    self.store.update(cx, |s, cx| {
+                        s.close_popovers();
+                        s.rail_tab = tab;
+                        if tab == 1 {
+                            s.show_info = false;
+                        }
+                        if s.compact_layout {
+                            s.compact_sidebar_open = true;
+                            s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
+                        }
+                        cx.notify();
+                    });
+                    match tab {
+                        1 => {
+                            social_actions::load_contacts_now(self.store.clone(), cx);
+                            social_actions::load_friend_requests_now(self.store.clone(), cx);
+                        }
+                        2 => social_actions::load_notifications_now(self.store.clone(), cx),
+                        3 => social_actions::load_todos_now(self.store.clone(), cx),
+                        4 => chat_actions::refresh_hidden_msgs_now(self.store.clone(), cx),
+                        _ => {}
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
+
+        // Cmd/Ctrl+Shift+I (always) or Cmd/Ctrl+I (outside composer) toggles Info panel.
+        if ctrl_or_cmd && !alt && key.eq_ignore_ascii_case("i") {
+            let toggled = self.store.update(cx, |s, cx| {
+                if !s.logged_in || s.active.is_none() || s.rail_tab == 1 {
+                    return false;
+                }
+                s.show_info = !s.show_info;
+                if s.show_info {
+                    s.info_drawer_gen = s.info_drawer_gen.wrapping_add(1);
+                }
+                cx.notify();
+                true
+            });
+            if toggled {
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // Cmd/Ctrl+Shift+M toggles mute on the active conversation.
+        if ctrl_or_cmd && shift && !alt && key.eq_ignore_ascii_case("m") {
+            let active_mute = {
+                let s = self.store.read(cx);
+                if !s.logged_in {
+                    None
+                } else {
+                    s.active_thread()
+                        .map(|th| (th.id.clone(), th.muted, s.lang()))
+                }
+            };
+            if let Some((tid, muted, lang)) = active_mute {
+                let next_mute = !muted;
+                let lbl = if next_mute {
+                    t(lang, "Đã tắt thông báo", "Muted conversation")
+                } else {
+                    t(lang, "Đã bật thông báo", "Unmuted conversation")
+                };
+                social_actions::mute_thread_duration(
+                    self.store.clone(),
+                    tid,
+                    next_mute,
+                    if next_mute { -1 } else { 0 },
+                    lbl,
+                    cx,
+                );
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // Cmd/Ctrl+N opens Create Group modal.
+        if ctrl_or_cmd && !shift && !alt && key.eq_ignore_ascii_case("n") {
+            if self.store.read(cx).logged_in {
+                self.store.update(cx, |s, cx| {
+                    s.close_popovers();
+                    s.create_group_open = true;
+                    cx.notify();
+                });
+                social_actions::load_contacts_now(self.store.clone(), cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // Alt+Up / Alt+Down navigates to the previous / next conversation in the active list.
+        if alt && !ctrl_or_cmd && !shift && (key == "up" || key == "down") {
+            let next_tid = {
+                let s = self.store.read(cx);
+                if !s.logged_in || s.rail_tab != 0 {
+                    None
+                } else {
+                    let pool: Vec<_> = s
+                        .threads
+                        .iter()
+                        .filter(|th| {
+                            !th.hidden && sidebar::is_active_conversation(th, s.active.as_deref())
+                        })
+                        .cloned()
+                        .collect();
+                    let entries = sidebar::build_sidebar_entries(
+                        &pool,
+                        s.side_tab == 1,
+                        s.stranger_filter,
+                        s.only_unread,
+                        s.only_groups,
+                        s.label_filter,
+                    );
+                    let ids: Vec<String> = entries
+                        .into_iter()
+                        .filter_map(|e| match e {
+                            sidebar::SidebarEntry::Thread(th) => Some(th.id),
+                            sidebar::SidebarEntry::StrangersGroup { .. } => None,
+                        })
+                        .collect();
+                    if ids.is_empty() {
+                        None
+                    } else if let Some(cur) = s.active.as_deref() {
+                        match ids.iter().position(|id| id == cur) {
+                            Some(idx) if key == "down" => {
+                                ids.get((idx + 1).min(ids.len() - 1)).cloned()
+                            }
+                            Some(idx) => ids.get(idx.saturating_sub(1)).cloned(),
+                            None => ids.first().cloned(),
+                        }
+                    } else {
+                        ids.first().cloned()
+                    }
+                }
+            };
+            if let Some(tid) = next_tid {
+                chat_actions::select_thread(self.store.clone(), tid, cx);
+                cx.stop_propagation();
+            }
         }
     }
 }

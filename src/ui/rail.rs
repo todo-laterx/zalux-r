@@ -23,12 +23,13 @@ use crate::ui::common::{count_badge, render_avatar};
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hex, hexa, palette};
 
-/// 4 tab thanh điều hướng trái: Tin nhắn · Bạn bè · Thông báo · Thùng rác.
+/// Five primary rail tabs: Messages · Contacts · Notifications · To-Do · Recalled & Trash.
 #[allow(dead_code)]
 pub const RAIL_TABS: &[(usize, &str, &str)] = &[
     (0, "Tin nhắn", "chat"),
     (1, "Bạn bè", "user-plus"),
     (2, "Thông báo", "bell"),
+    (3, "Giao việc", "check-square"),
     (4, "Thùng rác", "trash"),
 ];
 
@@ -37,6 +38,7 @@ pub fn rail_tab_label(tab: usize, lang: Lang) -> &'static str {
         0 => t(lang, "Tin nhắn", "Messages"),
         1 => t(lang, "Bạn bè", "Contacts"),
         2 => t(lang, "Thông báo", "Notifications"),
+        3 => t(lang, "Giao việc", "To-Do"),
         4 => t(lang, "Tin nhắn thu hồi & Thùng rác", "Recalled & Trash"),
         _ => t(lang, "Tin nhắn", "Messages"),
     }
@@ -207,8 +209,12 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         me_name,
         current_tab,
         total_unread,
+        incoming_reqs_count,
         unseen_notifs,
+        pending_todos_count,
         trash_count,
+        cloud_id,
+        active_is_cloud,
         settings_open,
         has_update_notice,
         update_ready,
@@ -221,11 +227,18 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         } else {
             s.me.avatar.clone()
         };
+        let incoming_reqs_count = s.incoming_reqs.len() as i64;
+        let pending_todos_count = s.todos.iter().filter(|item| !item.done).count() as i64;
         let trash_count = s
             .hidden_msgs_cache
             .iter()
             .filter(|item| item.trashed)
             .count() as i64;
+        let cloud_id = s.resolve_cloud_id();
+        let active_is_cloud = s.rail_tab == 0
+            && cloud_id
+                .as_deref()
+                .is_some_and(|cid| s.active.as_deref() == Some(cid));
         let has_update_notice = s.update_state.has_update_notice();
         let update_ready = matches!(
             s.update_state.phase,
@@ -240,8 +253,12 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             s.me.name.clone(),
             s.rail_tab,
             s.unread_total(),
+            incoming_reqs_count,
             s.unread_notifications_count() as i64,
+            pending_todos_count,
             trash_count,
+            cloud_id,
+            active_is_cloud,
             s.settings_open,
             has_update_notice,
             update_ready,
@@ -361,7 +378,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
-    // Tab 1: Bạn bè
+    // Tab 1: Contacts (badge shows pending incoming friend requests)
     let st1 = store.clone();
     let tab_contacts = rail_nav_btn(
         "rail-tab-contacts",
@@ -371,7 +388,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         13.0,
         current_tab == 1,
         false,
-        None,
+        format_badge(incoming_reqs_count),
         false,
         pal,
         move |_, cx| {
@@ -397,7 +414,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
-    // Tab 2: Thông báo
+    // Tab 2: Notifications
     let st2 = store.clone();
     let tab_notifs = rail_nav_btn(
         "rail-tab-notifs",
@@ -429,6 +446,41 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                 cx.notify();
             });
             social_actions::load_notifications_now(st2.clone(), cx);
+        },
+    );
+
+    // Tab 3: Global To-Do board
+    let st3 = store.clone();
+    let tab_todos = rail_nav_btn(
+        "rail-tab-todos",
+        rail_tab_label(3, lang),
+        IconKind::CheckSquare,
+        19.5,
+        13.0,
+        current_tab == 3,
+        false,
+        format_badge(pending_todos_count),
+        true,
+        pal,
+        move |_, cx| {
+            st3.update(cx, |s, cx| {
+                let was_todos = s.rail_tab == 3;
+                s.chat_menu = false;
+                s.show_info = false;
+                if s.compact_layout {
+                    if was_todos && s.compact_sidebar_open {
+                        s.compact_sidebar_open = false;
+                    } else {
+                        s.rail_tab = 3;
+                        s.compact_sidebar_open = true;
+                        s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
+                    }
+                } else {
+                    s.rail_tab = 3;
+                }
+                cx.notify();
+            });
+            social_actions::load_todos_now(st3.clone(), cx);
         },
     );
 
@@ -579,6 +631,50 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         );
     }
 
+    // Bottom quick shortcut: My Cloud (1-click jump to personal cloud thread)
+    let st_cloud = store.clone();
+    let cloud_id_click = cloud_id;
+    let btn_cloud = rail_nav_btn(
+        "rail-btn-cloud",
+        t(lang, "Cloud của tôi", "My Cloud"),
+        IconKind::Cloud,
+        19.5,
+        11.0,
+        active_is_cloud,
+        false,
+        None,
+        false,
+        pal,
+        move |_, cx| {
+            let cid = cloud_id_click
+                .clone()
+                .or_else(|| st_cloud.read(cx).resolve_cloud_id())
+                .or_else(api::send2me_id);
+            if let Some(cid) = cid {
+                st_cloud.update(cx, |s, cx| {
+                    s.close_popovers();
+                    s.rail_tab = 0;
+                    s.compact_sidebar_open = false;
+                    cx.notify();
+                });
+                chat_actions::select_thread(st_cloud.clone(), cid, cx);
+            } else {
+                st_cloud.update(cx, |s, cx| {
+                    let lang = s.lang();
+                    s.show_toast(
+                        t(
+                            lang,
+                            "Chưa tìm thấy Cloud của tôi",
+                            "My Cloud conversation not found yet",
+                        ),
+                        true,
+                        cx,
+                    );
+                });
+            }
+        },
+    );
+
     let _ = rail_tab_label(current_tab, lang);
 
     div()
@@ -598,8 +694,10 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .child(tab_chat)
         .child(tab_contacts)
         .child(tab_notifs)
+        .child(tab_todos)
         .child(tab_trash)
         .child(div().flex_1())
+        .child(btn_cloud)
         .child(btn_settings)
         .into_any_element()
 }

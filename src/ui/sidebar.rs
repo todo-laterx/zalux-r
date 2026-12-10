@@ -309,11 +309,15 @@ pub struct SidebarView {
     store: Entity<AppStore>,
     search_input: Entity<InputState>,
     recalled_search_input: Entity<InputState>,
+    todo_input: Entity<InputState>,
     thread_scroll: UniformListScrollHandle,
     trash_scroll: ScrollHandle,
     trash_sub_tab: usize,
     recalled_filter_kind: usize,
     notif_filter: usize,
+    todo_filter: usize,
+    todo_due_preset: usize,
+    todo_link_active: bool,
     search_seq: u64,
     search_loading: bool,
     last_search_sync: String,
@@ -340,6 +344,8 @@ impl SidebarView {
             "Search chat or recalled text…",
         );
         let recalled_search_input = cx.new(|cx| InputState::new(window, cx).placeholder(rec_ph));
+        let todo_ph = t(lang, "Nhập việc cần làm mới…", "Add a new task…");
+        let todo_input = cx.new(|cx| InputState::new(window, cx).placeholder(todo_ph));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&store, |_this, _store, cx| {
@@ -365,16 +371,29 @@ impl SidebarView {
                 }
             },
         ));
+        subscriptions.push(cx.subscribe_in(
+            &todo_input,
+            window,
+            |this, _state, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_new_todo(window, cx);
+                }
+            },
+        ));
 
         Self {
             store,
             search_input,
             recalled_search_input,
+            todo_input,
             thread_scroll: UniformListScrollHandle::new(),
             trash_scroll: ScrollHandle::new(),
             trash_sub_tab: 0,
             recalled_filter_kind: 0,
             notif_filter: 0,
+            todo_filter: 0,
+            todo_due_preset: 0,
+            todo_link_active: true,
             search_seq: 0,
             search_loading: false,
             last_search_sync: initial_search,
@@ -383,6 +402,46 @@ impl SidebarView {
             last_lang: lang,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn submit_new_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.todo_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let due_ms = match self.todo_due_preset {
+            1 => now_ms + 3 * 3_600 * 1_000,
+            2 => now_ms + 24 * 3_600 * 1_000,
+            3 => now_ms + 3 * 24 * 3_600 * 1_000,
+            _ => 0,
+        };
+        let (me_uid, tid) = {
+            let s = self.store.read(cx);
+            let tid = if self.todo_link_active {
+                s.active.clone()
+            } else {
+                None
+            };
+            (s.my_uid.clone(), tid)
+        };
+        let assignees = if me_uid.is_empty() {
+            Vec::new()
+        } else {
+            vec![me_uid]
+        };
+        self.todo_input.update(cx, |st, cx| st.set_value("", window, cx));
+        social_actions::todo_create_with_options(
+            self.store.clone(),
+            text,
+            assignees,
+            due_ms,
+            tid,
+            cx,
+        );
     }
 
     fn on_search_input_event(
@@ -1566,10 +1625,11 @@ impl SidebarView {
             .flex_col()
             .pb(px(14.0));
 
-        // --- Trường hợp 1: Chưa nhập từ khoá -> Lọc nhanh (Nhắc bạn / Biểu cảm) & Tìm gần đây ---
+        // Case 1: Empty search query -> quick filters (Mentions / Reactions / Starred) & recent
         if q.is_empty() {
             let mentions_on = active_msg_filter == Some("mentions");
             let reacts_on = active_msg_filter == Some("reactions");
+            let starred_on = active_msg_filter == Some("starred");
 
             let filter_section = div()
                 .w_full()
@@ -1584,6 +1644,7 @@ impl SidebarView {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
                         .child(
@@ -1661,6 +1722,52 @@ impl SidebarView {
                                     this.trigger_global_msg_filter(next, cx);
                                 }))
                                 .child(t(lang, "Biểu cảm", "Reactions")),
+                        )
+                        .child(
+                            div()
+                                .id("search-quick-starred")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded_full()
+                                .bg(if starred_on {
+                                    pal.accent_soft
+                                } else {
+                                    pal.surface2
+                                })
+                                .border_1()
+                                .border_color(if starred_on {
+                                    pal.accent
+                                } else {
+                                    pal.border
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if starred_on {
+                                    pal.accent_fg
+                                } else {
+                                    pal.text2
+                                })
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let cur = this.store.read(cx).search_msg_filter;
+                                    let next = if cur == Some("starred") {
+                                        None
+                                    } else {
+                                        Some("starred")
+                                    };
+                                    this.trigger_global_msg_filter(next, cx);
+                                }))
+                                .child(icon(
+                                    IconKind::StarFilled,
+                                    11.5,
+                                    if starred_on { pal.accent_fg } else { pal.amber },
+                                ))
+                                .child(t(lang, "Đánh dấu", "Starred")),
                         ),
                 );
 
@@ -1674,6 +1781,12 @@ impl SidebarView {
                     format!(
                         "{} ({})",
                         t(lang, "Tin nhắn nhắc bạn", "Messages mentioning you"),
+                        visible_filtered.len()
+                    )
+                } else if mode == "starred" {
+                    format!(
+                        "{} ({})",
+                        t(lang, "Tin nhắn đã đánh dấu", "Starred messages"),
                         visible_filtered.len()
                     )
                 } else {
@@ -4251,6 +4364,513 @@ impl SidebarView {
             .child(list)
             .into_any_element()
     }
+    fn render_todos_pane(
+        &mut self,
+        pal: Palette,
+        lang: Lang,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (todos, loading, active_name) = {
+            let s = self.store.read(cx);
+            let active_name = s.active_thread().map(|th| th.name.clone());
+            (s.todos.clone(), s.todo_loading, active_name)
+        };
+
+        let total_cnt = todos.len();
+        let pending_cnt = todos.iter().filter(|item| !item.done).count();
+        let done_cnt = total_cnt.saturating_sub(pending_cnt);
+
+        let filtered: Vec<api::TodoItem> = todos
+            .into_iter()
+            .filter(|item| match self.todo_filter {
+                1 => !item.done,
+                2 => item.done,
+                _ => true,
+            })
+            .collect();
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let st_refresh = self.store.clone();
+        let header = div()
+            .w_full()
+            .px(px(14.0))
+            .pt(px(14.0))
+            .pb(px(10.0))
+            .border_b_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.text)
+                                    .child(t(lang, "Giao việc", "To-Do")),
+                            )
+                            .child(pill_badge(
+                                format!("{pending_cnt}/{total_cnt}"),
+                                pal.surface2,
+                                pal.text2,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("todo-pane-refresh")
+                            .size(px(28.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface2))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(t(lang, "Tải lại danh sách", "Refresh tasks"))
+                                    .build(window, cx)
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                social_actions::load_todos_now(st_refresh.clone(), cx);
+                            })
+                            .child(icon(IconKind::Sync, 14.5, pal.text2)),
+                    ),
+            )
+            // Quick-add task input + submit button
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.todo_input).small().cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .id("todo-pane-add-btn")
+                            .size(px(30.0))
+                            .rounded(px(8.0))
+                            .bg(pal.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.accent.opacity(0.88)))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(t(lang, "Thêm việc mới", "Add task"))
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.submit_new_todo(window, cx);
+                            }))
+                            .child(icon(IconKind::Plus, 15.0, hex(0xffffff))),
+                    ),
+            )
+            // Due-date preset chips
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(filter_chip_el(
+                        "todo-due-0",
+                        t(lang, "Không hạn", "No due"),
+                        None,
+                        self.todo_due_preset == 0,
+                        pal,
+                        {
+                            let view = cx.entity().downgrade();
+                            move |_, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.todo_due_preset = 0;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    ))
+                    .child(filter_chip_el(
+                        "todo-due-1",
+                        t(lang, "+3 giờ", "+3h"),
+                        None,
+                        self.todo_due_preset == 1,
+                        pal,
+                        {
+                            let view = cx.entity().downgrade();
+                            move |_, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.todo_due_preset = 1;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    ))
+                    .child(filter_chip_el(
+                        "todo-due-2",
+                        t(lang, "Ngày mai", "Tomorrow"),
+                        None,
+                        self.todo_due_preset == 2,
+                        pal,
+                        {
+                            let view = cx.entity().downgrade();
+                            move |_, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.todo_due_preset = 2;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    ))
+                    .child(filter_chip_el(
+                        "todo-due-3",
+                        t(lang, "+3 ngày", "+3d"),
+                        None,
+                        self.todo_due_preset == 3,
+                        pal,
+                        {
+                            let view = cx.entity().downgrade();
+                            move |_, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.todo_due_preset = 3;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    )),
+            )
+            .children(active_name.map(|tname| {
+                let active_on = self.todo_link_active;
+                let lbl = format!(
+                    "{}: {}",
+                    t(lang, "Gắn hội thoại", "Link chat"),
+                    tname
+                );
+                div()
+                    .id("todo-link-active-toggle")
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(7.0))
+                    .bg(if active_on {
+                        pal.accent_soft
+                    } else {
+                        pal.surface
+                    })
+                    .border_1()
+                    .border_color(if active_on {
+                        pal.accent
+                    } else {
+                        pal.border
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.todo_link_active = !this.todo_link_active;
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if active_on {
+                            IconKind::Check
+                        } else {
+                            IconKind::Link
+                        },
+                        12.0,
+                        if active_on { pal.accent_fg } else { pal.muted },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.0))
+                            .text_color(if active_on { pal.accent_fg } else { pal.muted })
+                            .truncate()
+                            .child(lbl),
+                    )
+            }))
+            // Filter tabs: All / Pending / Done
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(filter_chip_el(
+                        "todo-filter-all",
+                        format!("{} ({total_cnt})", t(lang, "Tất cả", "All")),
+                        None,
+                        self.todo_filter == 0,
+                        pal,
+                        {
+                            let view = cx.entity().downgrade();
+                            move |_, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.todo_filter = 0;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    ))
+                    .child(filter_chip_el(
+                        "todo-filter-open",
+                        format!("{} ({pending_cnt})", t(lang, "Đang làm", "Open")),
+                        None,
+                        self.todo_filter == 1,
+                        pal,
+                        {
+                            let view = cx.entity().downgrade();
+                            move |_, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.todo_filter = 1;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    ))
+                    .child(filter_chip_el(
+                        "todo-filter-done",
+                        format!("{} ({done_cnt})", t(lang, "Xong", "Done")),
+                        None,
+                        self.todo_filter == 2,
+                        pal,
+                        {
+                            let view = cx.entity().downgrade();
+                            move |_, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.todo_filter = 2;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    )),
+            );
+
+        let mut list = div()
+            .id("sidebar-todos-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+
+        if loading && filtered.is_empty() {
+            list = list.child(render_skeleton_rows(4, pal));
+        } else if filtered.is_empty() {
+            list = list.child(render_icon_empty_state(
+                IconKind::CheckSquare,
+                t(lang, "Chưa có công việc nào", "No tasks yet"),
+                t(
+                    lang,
+                    "Tạo công việc mới ở trên hoặc bấm Giao việc từ menu tin nhắn.",
+                    "Add a task above or choose Create To-Do from any message menu.",
+                ),
+                pal,
+            ));
+        } else {
+            for (idx, item) in filtered.into_iter().enumerate() {
+                let id_toggle = item.id.clone();
+                let id_del = item.id.clone();
+                let done = item.done;
+                let st_toggle = self.store.clone();
+                let st_del = self.store.clone();
+                let overdue = !done && item.due_ms > 0 && item.due_ms < now_ms;
+                let due_label = if item.due_ms > 0 {
+                    let day = crate::ui::common::fmt_day_sep(item.due_ms, lang);
+                    let hm = crate::ui::common::fmt_time(item.due_ms);
+                    if !day.is_empty() && !hm.is_empty() {
+                        Some(format!("{day} · {hm}"))
+                    } else if !hm.is_empty() {
+                        Some(hm)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let created_lbl = if item.created_ms > 0 {
+                    fmt_rel_time(item.created_ms, lang)
+                } else {
+                    String::new()
+                };
+
+                list = list.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "todo-row-{idx}-{}",
+                            item.id
+                        ))))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(if done { pal.surface } else { pal.surface2 })
+                        .border_1()
+                        .border_color(if overdue {
+                            hexa(0xdf6b73, 0.42)
+                        } else {
+                            pal.border
+                        })
+                        .flex()
+                        .items_start()
+                        .gap(px(9.0))
+                        .child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "todo-chk-{idx}-{}",
+                                    item.id
+                                ))))
+                                .mt(px(2.0))
+                                .size(px(18.0))
+                                .rounded(px(5.0))
+                                .bg(if done { pal.green } else { pal.bg2 })
+                                .border_1()
+                                .border_color(if done { pal.green } else { pal.border_strong })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    social_actions::todo_toggle_now(
+                                        st_toggle.clone(),
+                                        id_toggle.clone(),
+                                        !done,
+                                        cx,
+                                    );
+                                })
+                                .children(done.then(|| icon(IconKind::Check, 12.0, hex(0xffffff)))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(if done {
+                                            FontWeight::NORMAL
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if done { pal.muted } else { pal.text })
+                                        .when(done, |d| d.line_through())
+                                        .child(item.content),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .children(due_label.map(|dl| {
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(5.0))
+                                                .bg(if overdue {
+                                                    hexa(0xdf6b73, 0.16)
+                                                } else {
+                                                    hexa(0xd49a45, 0.14)
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if overdue {
+                                                    pal.danger
+                                                } else {
+                                                    pal.amber
+                                                })
+                                                .child(icon(
+                                                    IconKind::Clock,
+                                                    10.0,
+                                                    if overdue { pal.danger } else { pal.amber },
+                                                ))
+                                                .child(dl)
+                                        }))
+                                        .children((!created_lbl.is_empty()).then(|| {
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(pal.faint)
+                                                .child(created_lbl)
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "todo-del-{idx}-{}",
+                                    item.id
+                                ))))
+                                .size(px(24.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hexa(0xdf6b73, 0.16)))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(t(lang, "Xoá công việc", "Delete task"))
+                                        .build(window, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    social_actions::todo_delete_now(
+                                        st_del.clone(),
+                                        id_del.clone(),
+                                        cx,
+                                    );
+                                })
+                                .child(icon(IconKind::Trash, 13.0, pal.muted)),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(list)
+            .into_any_element()
+    }
 }
 
 impl Render for SidebarView {
@@ -4275,12 +4895,15 @@ impl Render for SidebarView {
         }
         self.last_search_open = store_search_open;
 
-        // Đồng bộ placeholder khi người dùng đổi ngôn ngữ VI/EN.
+        // Sync placeholders when UI language switches between VI and EN.
         if self.last_lang != lang {
             self.last_lang = lang;
             let search_ph = t(lang, "Tìm kiếm", "Search");
             self.search_input
                 .update(cx, |st, cx| st.set_placeholder(search_ph, window, cx));
+            let todo_ph = t(lang, "Nhập việc cần làm mới…", "Add a new task…");
+            self.todo_input
+                .update(cx, |st, cx| st.set_placeholder(todo_ph, window, cx));
         }
 
         // Đồng bộ ngược nếu `store.search` bị xoá từ bên ngoài (vd đăng xuất / reset).
@@ -4293,6 +4916,7 @@ impl Render for SidebarView {
         let main_pane: AnyElement = match rail_tab {
             1 => self.render_contacts_sidebar(pal, lang, cx),
             2 => self.render_notifications_pane(pal, lang, cx),
+            3 => self.render_todos_pane(pal, lang, window, cx),
             4 => self.render_trash_pane(pal, lang, cx),
             _ => self.render_threads_pane(pal, lang, window, cx),
         };

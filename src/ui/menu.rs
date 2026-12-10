@@ -143,6 +143,7 @@ pub struct MenuCtx {
     pub mine: bool,
     pub system: bool,
     pub group: bool,
+    pub can_delete_all: bool,
     pub oa: bool,
     pub pending: bool,
     pub has_ids: bool,
@@ -196,16 +197,20 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
     out
 }
 
-/// Mục trong submenu "Tuỳ chọn khác" (thứ tự Zalo: lưu docs, nhắc hẹn, ẩn tin, thùng rác, thu hồi).
+/// Submenu items under "More options" (Save to Cloud, Reminder, To-Do, Hide, Trash, Recall, Delete for all).
 pub fn more_items(ctx: &MenuCtx) -> Vec<&'static str> {
     let mut out = vec!["savedoc"];
     if !ctx.system {
         out.push("remind");
+        out.push("todo");
         out.push("hidemsg");
         out.push("trashmsg");
     }
     if ctx.mine && !ctx.oa && !ctx.system && ctx.has_ids && !ctx.pending {
         out.push("recall");
+    }
+    if ctx.can_delete_all && !ctx.oa && !ctx.system && ctx.has_ids && !ctx.pending {
+        out.push("del_all");
     }
     out
 }
@@ -487,6 +492,7 @@ fn run_msg_action(
         "remind" => chat_actions::remind_msg(store.clone(), idx, cx),
         "todo" => chat_actions::todo_from_msg(store.clone(), idx, cx),
         "recall" => chat_actions::recall_msg(store.clone(), idx, cx),
+        "del_all" => chat_actions::delete_msg_for_all(store.clone(), idx, cx),
         "delete" => chat_actions::delete_msg(store.clone(), idx, cx),
         "detail" => chat_actions::open_msg_detail(store.clone(), idx, cx),
         "react" => {
@@ -581,12 +587,17 @@ pub fn render_message_menu(
         let m = s.messages.get(idx)?.clone();
         let thread = s.active_thread().cloned();
         let is_group = thread.as_ref().map(|t| t.group).unwrap_or(false);
+        let is_group_admin = is_group
+            && !s.my_uid.is_empty()
+            && (s.group_info.creator_id == s.my_uid
+                || s.group_info.admin_ids.iter().any(|id| id == &s.my_uid));
         let album_len = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx).len();
         let has_ids = !m.id.is_empty() && !m.cli_id.is_empty();
         let ctx = MenuCtx {
             mine: m.mine,
             system: crate::ui::rows::is_system(&m),
             group: is_group,
+            can_delete_all: is_group && (m.mine || is_group_admin),
             oa: thread.as_ref().map(|t| t.oa).unwrap_or(false),
             pending: m.pending,
             has_ids,
@@ -977,6 +988,19 @@ pub fn render_message_menu(
                         move |_, cx| run_msg_action(&st, idx, "remind", mx as f64, my as f64, cx),
                     ));
                 }
+                "todo" => {
+                    sub_panel = sub_panel.child(ctx_row(
+                        "mctx-sub-todo",
+                        IconKind::CheckSquare,
+                        t(lang, "Giao việc từ tin nhắn", "Create To-Do from message"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| run_msg_action(&st, idx, "todo", mx as f64, my as f64, cx),
+                    ));
+                }
                 "detail" => {
                     sub_panel = sub_panel.child(ctx_row(
                         "mctx-sub-detail",
@@ -1053,6 +1077,23 @@ pub fn render_message_menu(
                         pal,
                         None,
                         move |_, cx| run_msg_action(&st, idx, "recall", mx as f64, my as f64, cx),
+                    ));
+                }
+                "del_all" => {
+                    let needs_sep = !sub_list.contains(&"recall");
+                    if needs_sep {
+                        sub_panel = sub_panel.child(ctx_sep(pal));
+                    }
+                    sub_panel = sub_panel.child(ctx_row(
+                        "mctx-sub-del-all",
+                        IconKind::Trash,
+                        t(lang, "Xóa với mọi người", "Delete for everyone"),
+                        true,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| run_msg_action(&st, idx, "del_all", mx as f64, my as f64, cx),
                     ));
                 }
                 _ => {}

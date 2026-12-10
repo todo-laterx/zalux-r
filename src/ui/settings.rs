@@ -530,6 +530,8 @@ pub struct SettingsModalView {
     pin_input: Entity<InputState>,
     qr_input: Entity<InputState>,
     qr_edit_input: Entity<InputState>,
+    qm_shortcut_input: Entity<InputState>,
+    qm_text_input: Entity<InputState>,
     editing_qr_idx: Option<usize>,
     last_lang: Lang,
     _subs: Vec<Subscription>,
@@ -557,6 +559,16 @@ impl SettingsModalView {
                 lang,
                 "Nhập nội dung phản hồi nhanh…",
                 "Enter quick reply message…",
+            ))
+        });
+        let qm_shortcut_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(lang, "Phím tắt (vd ok)", "Shortcut (e.g. ok)"))
+        });
+        let qm_text_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                lang,
+                "Nội dung tin nhắn nhanh…",
+                "Quick message text…",
             ))
         });
 
@@ -595,6 +607,15 @@ impl SettingsModalView {
                 }
             },
         ));
+        subs.push(cx.subscribe_in(
+            &qm_text_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_quick_message(window, cx);
+                }
+            },
+        ));
 
         Self {
             store,
@@ -606,6 +627,8 @@ impl SettingsModalView {
             pin_input,
             qr_input,
             qr_edit_input,
+            qm_shortcut_input,
+            qm_text_input,
             editing_qr_idx: None,
             last_lang: lang,
             _subs: subs,
@@ -683,12 +706,41 @@ impl SettingsModalView {
         });
     }
 
-    #[allow(dead_code)]
     fn clear_hidden_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         social_actions::reset_hidden_chat_pin_now(self.store.clone(), String::new(), cx);
         self.pin_input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
         });
+    }
+
+    fn add_quick_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shortcut = self
+            .qm_shortcut_input
+            .read(cx)
+            .value()
+            .trim()
+            .trim_start_matches('/')
+            .to_string();
+        let text = self.qm_text_input.read(cx).value().trim().to_string();
+        if shortcut.is_empty() || text.is_empty() {
+            return;
+        }
+        let mut next = self.store.read(cx).shell_settings.quick_messages.clone();
+        if next.len() >= 30 {
+            return;
+        }
+        next.retain(|item| !item.shortcut.eq_ignore_ascii_case(&shortcut));
+        next.push(window_state::QuickMessageItem { shortcut, text });
+        apply_shell_patch(
+            &self.store,
+            json!({ "quick_messages": next }),
+            Some(window),
+            cx,
+        );
+        self.qm_shortcut_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.qm_text_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
     }
 
     fn add_quick_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1201,9 +1253,9 @@ impl SettingsModalView {
         &self,
         lang: Lang,
         cfg: &window_state::ShellSettings,
-        _hidden_pin_count: usize,
+        hidden_pin_count: usize,
         pal: Palette,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = cfg.privacy_count();
         let status_text = if count > 0 {
@@ -1361,6 +1413,130 @@ impl SettingsModalView {
                             .text_size(px(12.0))
                             .text_color(if count > 0 { pal.green } else { pal.muted })
                             .child(status_text),
+                    ),
+            )
+            // Hidden chat PIN management card
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .child(section_title(
+                        t(lang, "Mã PIN hội thoại ẩn", "Hidden conversation PIN"),
+                        pal,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon(IconKind::Lock, 15.0, pal.accent_fg))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .child(t(
+                                                lang,
+                                                "Đổi hoặc xoá mã PIN 4 số",
+                                                "Change or clear 4-digit PIN",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(pal.surface2)
+                                    .text_size(px(11.0))
+                                    .text_color(pal.muted)
+                                    .child(if lang.is_en() {
+                                        format!("{hidden_pin_count} protected")
+                                    } else {
+                                        format!("{hidden_pin_count} hội thoại có PIN")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.muted)
+                            .whitespace_normal()
+                            .child(t(
+                                lang,
+                                "Nhập mã PIN 4 chữ số mới để đặt lại cho các hội thoại đang ẩn trên Zalux, hoặc bấm Gỡ PIN để mở tìm kiếm thường.",
+                                "Enter a new 4-digit PIN to reset hidden conversations in Zalux, or clear PIN protection.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.pin_input).small().w_full()),
+                            )
+                            .child(
+                                div()
+                                    .id("set-pin-save")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.accent)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_ink)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.accent2))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.submit_hidden_pin(window, cx);
+                                    }))
+                                    .child(t(lang, "Đặt lại PIN", "Update PIN")),
+                            )
+                            .when(hidden_pin_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id("set-pin-clear")
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(hexa(0xdf6b73, 0.14))
+                                        .border_1()
+                                        .border_color(hexa(0xdf6b73, 0.30))
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.danger)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hexa(0xdf6b73, 0.24)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.clear_hidden_pin(window, cx);
+                                        }))
+                                        .child(t(lang, "Gỡ PIN", "Clear PIN")),
+                                )
+                            }),
                     ),
             )
             .into_any_element()
@@ -2030,6 +2206,202 @@ impl SettingsModalView {
                             .child(t(lang, "Thêm", "Add")),
                     ),
             )
+            // Slash quick messages inside chat composer (`/shortcut`)
+            .child(div().w_full().h(px(1.0)).my(px(4.0)).bg(pal.border))
+            .child({
+                let qms = cfg.quick_messages.clone();
+                let qm_count = qms.len();
+                let st_qm_reset = self.store.clone();
+                let on_qm_add = cx.listener(|this, _, window, cx| {
+                    this.add_quick_message(window, cx);
+                });
+                let qm_head = if lang.is_en() {
+                    format!("Chat quick messages ({qm_count}/30) — type / in composer")
+                } else {
+                    format!("Tin nhắn nhanh trong chat ({qm_count}/30) — gõ / ở ô nhập")
+                };
+
+                let mut qm_list = div().w_full().flex().flex_col().gap(px(6.0));
+                if qms.is_empty() {
+                    qm_list = qm_list.child(
+                        div()
+                            .w_full()
+                            .p(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_size(px(12.0))
+                            .text_color(pal.muted)
+                            .child(t(
+                                lang,
+                                "Chưa có tin nhắn nhanh nào — thêm phím tắt bên dưới.",
+                                "No quick messages yet — add a shortcut below.",
+                            )),
+                    );
+                } else {
+                    for (idx, item) in qms.iter().enumerate() {
+                        let st_del_qm = self.store.clone();
+                        let sc_lbl = format!("/{}", item.shortcut);
+                        qm_list = qm_list.child(
+                            div()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(10.0))
+                                .bg(pal.surface)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
+                                        .bg(pal.accent_soft)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.accent_fg)
+                                        .flex_shrink_0()
+                                        .child(sc_lbl),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text)
+                                        .truncate()
+                                        .child(item.text.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(SharedString::from(format!(
+                                            "set-qm-del-{idx}"
+                                        ))))
+                                        .size(px(26.0))
+                                        .rounded(px(7.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hexa(0xdf6b73, 0.18)))
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            let mut next = st_del_qm
+                                                .read(cx)
+                                                .shell_settings
+                                                .quick_messages
+                                                .clone();
+                                            if idx < next.len() {
+                                                next.remove(idx);
+                                                apply_shell_patch(
+                                                    &st_del_qm,
+                                                    json!({ "quick_messages": next }),
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }
+                                        })
+                                        .child(icon(IconKind::Trash, 13.5, pal.danger)),
+                                ),
+                        );
+                    }
+                }
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text2)
+                                    .child(qm_head),
+                            )
+                            .child(
+                                div()
+                                    .id("set-qm-reset")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_fg)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.accent_soft))
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        apply_shell_patch(
+                                            &st_qm_reset,
+                                            json!({
+                                                "quick_messages": window_state::default_quick_messages()
+                                            }),
+                                            Some(window),
+                                            cx,
+                                        );
+                                    })
+                                    .child(icon(IconKind::RotateCw, 12.5, pal.accent_fg))
+                                    .child(t(lang, "Khôi phục mẫu", "Reset defaults")),
+                            ),
+                    )
+                    .child(qm_list)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div().w(px(116.0)).flex_shrink_0().child(
+                                    Input::new(&self.qm_shortcut_input)
+                                        .small()
+                                        .disabled(qm_count >= 30)
+                                        .w_full(),
+                                ),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.qm_text_input)
+                                        .small()
+                                        .disabled(qm_count >= 30)
+                                        .w_full(),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("set-qm-add")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.accent)
+                                    .text_color(pal.accent_ink)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .when(qm_count >= 30, |d| d.opacity(0.45))
+                                    .when(qm_count < 30, |d| {
+                                        d.cursor_pointer()
+                                            .hover(move |s| s.bg(pal.accent2))
+                                            .on_click(on_qm_add)
+                                    })
+                                    .child(t(lang, "Thêm", "Add")),
+                            ),
+                    )
+            })
             .into_any_element()
     }
 
@@ -2475,7 +2847,7 @@ impl SettingsModalView {
         let st_tray = self.store.clone();
         let st_quit = self.store.clone();
 
-        // Tầng 2: Khối gộp công tắc Hệ thống (1 khung, kẻ mảnh line_soft)
+        // System toggle group
         let system_group = div()
             .w_full()
             .rounded(px(12.0))
@@ -2508,20 +2880,36 @@ impl SettingsModalView {
             ))
             .child(grouped_toggle_row(
                 "set-sys-minimize-tray",
-                IconKind::Bell,
-                t(
-                    lang,
-                    "Thu gọn xuống khay hệ thống khi bấm đóng",
-                    "Minimize to system tray when closing",
-                ),
-                t(
-                    lang,
-                    "Tắt tuỳ chọn này để bấm nút X thoát hẳn ứng dụng",
-                    "Turn off to quit Zalux completely when closing the window",
-                ),
+                IconKind::Minimize,
+                if cfg!(target_os = "macos") {
+                    t(
+                        lang,
+                        "Giữ Zalux chạy nền khi đóng cửa sổ",
+                        "Keep Zalux running when closing window",
+                    )
+                } else {
+                    t(
+                        lang,
+                        "Thu gọn xuống khay hệ thống khi bấm đóng",
+                        "Minimize to system tray when closing",
+                    )
+                },
+                if cfg!(target_os = "macos") {
+                    t(
+                        lang,
+                        "Tắt tuỳ chọn này để bấm nút đóng sẽ thoát hẳn ứng dụng",
+                        "Turn off to quit Zalux completely when closing the window",
+                    )
+                } else {
+                    t(
+                        lang,
+                        "Tắt tuỳ chọn này để bấm nút X thoát hẳn ứng dụng",
+                        "Turn off to quit Zalux completely when closing the window",
+                    )
+                },
                 cfg.minimize_to_tray,
                 false,
-                true,
+                false,
                 pal,
                 move |v, window, cx| {
                     apply_shell_patch(
@@ -2559,7 +2947,8 @@ impl SettingsModalView {
                 },
             ));
 
-        // Tầng 2b: Phím tắt gọn dạng kbd chips + nút Thoát Zalux rõ ràng
+        // Platform-aware keyboard shortcuts card + Quit Zalux action
+        let is_mac = cfg!(target_os = "macos");
         let shortcuts_card = div()
             .w_full()
             .px(px(12.0))
@@ -2582,18 +2971,52 @@ impl SettingsModalView {
                     .gap_x(px(14.0))
                     .gap_y(px(8.0))
                     .child(kbd_chip(
-                        "Ctrl+Shift+P",
+                        if is_mac { "⌘," } else { "Ctrl+," },
                         t(lang, "Thiết lập", "Settings"),
                         pal,
                     ))
-                    .child(kbd_chip("Ctrl+K", t(lang, "Tìm hội thoại", "Search chats"), pal))
                     .child(kbd_chip(
-                        "Ctrl+V",
+                        if is_mac { "⌘K" } else { "Ctrl+K" },
+                        t(lang, "Tìm hội thoại", "Search chats"),
+                        pal,
+                    ))
+                    .child(kbd_chip(
+                        if is_mac { "⌘F" } else { "Ctrl+F" },
+                        t(lang, "Tìm trong chat", "Find in chat"),
+                        pal,
+                    ))
+                    .child(kbd_chip(
+                        if is_mac { "⌘1–5" } else { "Ctrl+1–5" },
+                        t(lang, "Chuyển mục trái", "Switch rail tabs"),
+                        pal,
+                    ))
+                    .child(kbd_chip(
+                        if is_mac { "⌘⇧I" } else { "Ctrl+Shift+I" },
+                        t(lang, "Thông tin chat", "Toggle Info"),
+                        pal,
+                    ))
+                    .child(kbd_chip(
+                        if is_mac { "⌘⇧M" } else { "Ctrl+Shift+M" },
+                        t(lang, "Tắt/bật thông báo", "Mute chat"),
+                        pal,
+                    ))
+                    .child(kbd_chip(
+                        if is_mac { "⌘N" } else { "Ctrl+N" },
+                        t(lang, "Tạo nhóm", "New group"),
+                        pal,
+                    ))
+                    .child(kbd_chip(
+                        if is_mac { "⌥↑/↓" } else { "Alt+↑/↓" },
+                        t(lang, "Đổi hội thoại", "Prev/Next chat"),
+                        pal,
+                    ))
+                    .child(kbd_chip(
+                        if is_mac { "⌘V" } else { "Ctrl+V" },
                         t(lang, "Dán ảnh / tệp", "Paste media"),
                         pal,
                     ))
                     .child(kbd_chip(
-                        "Ctrl+Q",
+                        if is_mac { "⌘Q" } else { "Ctrl+Q" },
                         t(lang, "Thoát ứng dụng", "Quit app"),
                         pal,
                     )),
@@ -2607,14 +3030,14 @@ impl SettingsModalView {
                     .px(px(11.0))
                     .py(px(6.0))
                     .rounded(px(8.0))
-                    .bg(hexa(0xf05d67, if pal.is_dark { 0.14 } else { 0.10 }))
+                    .bg(hexa(0xdf6b73, if pal.is_dark { 0.14 } else { 0.10 }))
                     .border_1()
-                    .border_color(hexa(0xf05d67, 0.35))
+                    .border_color(hexa(0xdf6b73, 0.35))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.danger)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hexa(0xf05d67, if pal.is_dark { 0.24 } else { 0.18 })))
+                    .hover(move |s| s.bg(hexa(0xdf6b73, if pal.is_dark { 0.24 } else { 0.18 })))
                     .on_click(move |_, _, cx| {
                         st_quit.update(cx, |_, cx| {
                             cx.emit(crate::app::AppEvent::QuitApp);
@@ -2743,6 +3166,20 @@ impl Render for SettingsModalView {
                         "Nhập nội dung phản hồi nhanh…",
                         "Enter quick reply message…",
                     ),
+                    window,
+                    cx,
+                );
+            });
+            self.qm_shortcut_input.update(cx, |inp, cx| {
+                inp.set_placeholder(
+                    t(lang, "Phím tắt (vd ok)", "Shortcut (e.g. ok)"),
+                    window,
+                    cx,
+                );
+            });
+            self.qm_text_input.update(cx, |inp, cx| {
+                inp.set_placeholder(
+                    t(lang, "Nội dung tin nhắn nhanh…", "Quick message text…"),
                     window,
                     cx,
                 );

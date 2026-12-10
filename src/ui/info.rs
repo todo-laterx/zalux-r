@@ -336,6 +336,7 @@ pub struct InfoPanelView {
     alias_input: Entity<InputState>,
     group_name_input: Entity<InputState>,
     reminder_input: Entity<InputState>,
+    reminder_emoji: &'static str,
     todo_input: Entity<InputState>,
     archive_search_input: Entity<InputState>,
     archive_tab: Option<usize>,
@@ -425,8 +426,7 @@ impl InfoPanelView {
                 let val = state.read(cx).value().to_string();
                 this.store.update(cx, |s, _| s.reminder_title = val);
                 if matches!(ev, InputEvent::PressEnter { .. }) {
-                    social_actions::reminder_now(this.store.clone(), cx);
-                    state.update(cx, |inp, cx| inp.set_value("", window, cx));
+                    this.submit_reminder(window, cx);
                 }
             },
         ));
@@ -460,6 +460,7 @@ impl InfoPanelView {
             alias_input,
             group_name_input,
             reminder_input,
+            reminder_emoji: "⏰",
             todo_input,
             archive_search_input,
             archive_tab: None,
@@ -512,6 +513,31 @@ impl InfoPanelView {
         let tid = self.store.read(cx).active.clone();
         social_actions::todo_create_now(self.store.clone(), content, tid, cx);
         self.todo_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+    }
+
+    fn submit_reminder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.reminder_input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let (tid_opt, delay_mins) = {
+            let s = self.store.read(cx);
+            (s.active.clone(), s.reminder_delay_mins.max(1))
+        };
+        let Some(tid) = tid_opt else {
+            return;
+        };
+        let emoji = self.reminder_emoji.to_string();
+        social_actions::reminder_create_with_emoji(
+            self.store.clone(),
+            tid,
+            title,
+            delay_mins,
+            emoji,
+            cx,
+        );
+        self.reminder_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
     }
 
@@ -2618,12 +2644,39 @@ impl Render for InfoPanelView {
 
             if !is_closed("reminders") {
                 let view_rem_add = cx.entity().clone();
+                let mut emoji_chips = div().flex().flex_wrap().items_center().gap(px(4.0));
+                for (ei, em) in ["⏰", "📌", "📅", "🎉", "💼"].iter().enumerate() {
+                    let on = self.reminder_emoji == *em;
+                    let view_em = cx.entity().clone();
+                    let em_val = *em;
+                    emoji_chips = emoji_chips.child(
+                        div()
+                            .id(SharedString::from(format!("info-rem-em-{ei}")))
+                            .px(px(7.0))
+                            .py(px(2.5))
+                            .rounded(px(7.0))
+                            .bg(if on { pal.accent_soft } else { pal.surface2 })
+                            .border_1()
+                            .border_color(if on { pal.accent } else { pal.border })
+                            .text_size(px(12.5))
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                view_em.update(cx, |this, cx| {
+                                    this.reminder_emoji = em_val;
+                                    cx.notify();
+                                });
+                            })
+                            .child(*em),
+                    );
+                }
+
                 let mut delay_chips = div().flex().flex_wrap().gap(px(5.0));
                 for (vi_l, en_l, mins) in [
                     ("+15p", "+15m", 15i64),
                     ("+1 giờ", "+1h", 60),
                     ("+3 giờ", "+3h", 180),
                     ("Ngày mai", "Tomorrow", 1440),
+                    ("+1 tuần", "+1w", 10080),
                 ] {
                     let on = reminder_delay == mins;
                     let st_d = self.store.clone();
@@ -2664,13 +2717,12 @@ impl Render for InfoPanelView {
                                 pal,
                                 move |window, cx| {
                                     view_rem_add.update(cx, |this, cx| {
-                                        social_actions::reminder_now(this.store.clone(), cx);
-                                        this.reminder_input
-                                            .update(cx, |inp, cx| inp.set_value("", window, cx));
+                                        this.submit_reminder(window, cx);
                                     });
                                 },
                             )),
                     )
+                    .child(emoji_chips)
                     .child(delay_chips);
 
                 if reminders.is_empty() {
@@ -3136,6 +3188,77 @@ impl Render for InfoPanelView {
                         )
                         .child(render_toggle_switch(hid, true, pal)),
                 );
+
+                // Quick entry to starred messages in global filter view
+                let st_star = self.store.clone();
+                sec_security = sec_security.child(
+                    div()
+                        .id("info-sec-starred-row")
+                        .px(px(9.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(move |_, _, cx| {
+                            let (own_uid, own_name) = st_star.update(cx, |s, cx| {
+                                s.rail_tab = 0;
+                                s.search_open = true;
+                                s.search.clear();
+                                s.search_msg_filter = Some("starred");
+                                s.global_msg_search_limit = 20;
+                                if s.compact_layout {
+                                    s.compact_sidebar_open = true;
+                                    s.show_info = false;
+                                }
+                                cx.notify();
+                                let uid = if !s.me.uid.is_empty() {
+                                    s.me.uid.clone()
+                                } else {
+                                    s.my_uid.clone()
+                                };
+                                (uid, s.me.name.clone())
+                            });
+                            let st_bg = st_star.clone();
+                            cx.spawn(async move |cx: &mut AsyncApp| {
+                                let hits = spawn_bg(async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        api::filter_messages_global("starred", &own_uid, &own_name, 60)
+                                    })
+                                    .await
+                                    .unwrap_or_default()
+                                })
+                                .await
+                                .unwrap_or_default();
+                                st_bg.update(cx, |s, cx| {
+                                    if s.search_msg_filter == Some("starred") {
+                                        s.global_msg_search_hits = hits;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icon(IconKind::StarFilled, 14.5, pal.amber))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(pal.text)
+                                        .child(t(lang, "Tin nhắn đã đánh dấu", "Starred messages")),
+                                ),
+                        )
+                        .child(icon(IconKind::ChevronRight, 13.5, pal.muted)),
+                );
             }
             body = body.child(sec_security);
         }
@@ -3299,6 +3422,23 @@ impl Render for InfoPanelView {
                             },
                         )),
                 );
+                let st_unbl = self.store.clone();
+                let tid_unbl = tid.clone();
+                danger = danger.child(card_icon_btn(
+                    "info-danger-unblock",
+                    IconKind::Unlock,
+                    t(lang, "Bỏ chặn tin nhắn & cuộc gọi", "Unblock messages & calls"),
+                    CardBtnStyle::Ghost,
+                    pal,
+                    move |_, cx| {
+                        social_actions::block_friend_now(
+                            st_unbl.clone(),
+                            tid_unbl.clone(),
+                            false,
+                            cx,
+                        );
+                    },
+                ));
             }
             body = body.child(danger);
         }
@@ -4420,21 +4560,39 @@ pub fn render_person_card(
             if is_friend {
                 let st_bf = store.clone();
                 let uid_bf = person.uid.clone();
-                mlist = mlist.child(menu_row(
-                    "pc-m-blockfeed",
-                    IconKind::EyeOff,
-                    t(lang, "Chặn xem Nhật ký", "Block Timeline"),
-                    false,
-                    false,
-                    Box::new(move |_, cx| {
-                        social_actions::block_feed_now(
-                            st_bf.clone(),
-                            uid_bf.clone(),
-                            true,
-                            cx,
-                        );
-                    }),
-                ));
+                let st_ubf = store.clone();
+                let uid_ubf = person.uid.clone();
+                mlist = mlist
+                    .child(menu_row(
+                        "pc-m-blockfeed",
+                        IconKind::EyeOff,
+                        t(lang, "Chặn xem Nhật ký", "Block Timeline"),
+                        false,
+                        false,
+                        Box::new(move |_, cx| {
+                            social_actions::block_feed_now(
+                                st_bf.clone(),
+                                uid_bf.clone(),
+                                true,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_row(
+                        "pc-m-unblockfeed",
+                        IconKind::Eye,
+                        t(lang, "Bỏ chặn xem Nhật ký", "Unblock Timeline"),
+                        false,
+                        false,
+                        Box::new(move |_, cx| {
+                            social_actions::block_feed_now(
+                                st_ubf.clone(),
+                                uid_ubf.clone(),
+                                false,
+                                cx,
+                            );
+                        }),
+                    ));
             }
 
             // Nhóm thao tác nguy hiểm tách biệt bằng đường kẻ mảnh
@@ -4474,25 +4632,47 @@ pub fn render_person_card(
 
             let st_bl = store.clone();
             let uid_bl = person.uid.clone();
-            danger_list = danger_list.child(menu_row(
-                "pc-m-block",
-                IconKind::Shield,
-                t(lang, "Chặn tin nhắn và cuộc gọi", "Block messages & calls"),
-                false,
-                true,
-                Box::new(move |_, cx| {
-                    st_bl.update(cx, |s, cx| {
-                        s.person_card = None;
-                        cx.notify();
-                    });
-                    social_actions::block_friend_now(
-                        st_bl.clone(),
-                        uid_bl.clone(),
-                        true,
-                        cx,
-                    );
-                }),
-            ));
+            let st_ubl = store.clone();
+            let uid_ubl = person.uid.clone();
+            danger_list = danger_list
+                .child(menu_row(
+                    "pc-m-block",
+                    IconKind::Shield,
+                    t(lang, "Chặn tin nhắn và cuộc gọi", "Block messages & calls"),
+                    false,
+                    true,
+                    Box::new(move |_, cx| {
+                        st_bl.update(cx, |s, cx| {
+                            s.person_card = None;
+                            cx.notify();
+                        });
+                        social_actions::block_friend_now(
+                            st_bl.clone(),
+                            uid_bl.clone(),
+                            true,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(menu_row(
+                    "pc-m-unblock",
+                    IconKind::Unlock,
+                    t(lang, "Bỏ chặn tin nhắn và cuộc gọi", "Unblock messages & calls"),
+                    false,
+                    false,
+                    Box::new(move |_, cx| {
+                        st_ubl.update(cx, |s, cx| {
+                            s.person_card = None;
+                            cx.notify();
+                        });
+                        social_actions::block_friend_now(
+                            st_ubl.clone(),
+                            uid_ubl.clone(),
+                            false,
+                            cx,
+                        );
+                    }),
+                ));
 
             mlist = mlist.child(danger_list);
         }
@@ -4733,6 +4913,7 @@ pub fn render_group_card(
             ("Tạo mới ghi chú, nhắc hẹn", "Create notes & reminders", !gs.lock_create_post),
             ("Tạo mới bình chọn", "Create polls", !gs.lock_create_poll),
             ("Gửi tin nhắn", "Send messages", !gs.lock_send_msg),
+            ("Thêm thành viên mới vào nhóm", "Add new members to group", !gs.add_member_only),
         ]
         .iter()
         .enumerate()
@@ -4762,6 +4943,7 @@ pub fn render_group_card(
                                     2 => next.lock_create_post = !cur_s.lock_create_post,
                                     3 => next.lock_create_poll = !cur_s.lock_create_poll,
                                     4 => next.lock_send_msg = !cur_s.lock_send_msg,
+                                    5 => next.add_member_only = !cur_s.add_member_only,
                                     _ => {}
                                 }
                                 social_actions::update_group_settings_now(
@@ -4790,6 +4972,8 @@ pub fn render_group_card(
             ("Đánh dấu tin nhắn từ trưởng/phó nhóm", "Highlight messages from owner/admins", gs.sign_admin_msg),
             ("Cho phép thành viên mới đọc tin gần nhất", "Allow new members to read recent messages", gs.enable_msg_history),
             ("Cho phép dùng link tham gia nhóm", "Allow joining via invite link", gs.enable_link),
+            ("Hạn chế tính năng chống làm phiền", "Restrict spam & group features", gs.bann_feature),
+            ("Lọc nội dung media nhạy cảm", "Filter sensitive media content", gs.dirty_media),
         ]
         .iter()
         .enumerate()
@@ -4825,6 +5009,8 @@ pub fn render_group_card(
                                         0 => next.join_appr = !cur_s.join_appr,
                                         1 => next.sign_admin_msg = !cur_s.sign_admin_msg,
                                         2 => next.enable_msg_history = !cur_s.enable_msg_history,
+                                        4 => next.bann_feature = !cur_s.bann_feature,
+                                        5 => next.dirty_media = !cur_s.dirty_media,
                                         _ => {}
                                     }
                                     social_actions::update_group_settings_now(

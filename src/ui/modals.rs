@@ -114,7 +114,9 @@ pub struct GlobalModalsView {
     poll_allow_add: bool,
     poll_hide_voters: bool,
     poll_anonymous: bool,
+    poll_expire_hours: i64,
     poll_was_open: bool,
+    leave_silent: bool,
     // PollDetailModal
     poll_add_opt_input: Entity<InputState>,
     pd_poll_id: i64,
@@ -355,7 +357,9 @@ impl GlobalModalsView {
             poll_allow_add: true,
             poll_hide_voters: false,
             poll_anonymous: false,
+            poll_expire_hours: 0,
             poll_was_open: false,
+            leave_silent: false,
             poll_add_opt_input,
             pd_poll_id: 0,
             pd_selected: HashSet::new(),
@@ -421,6 +425,7 @@ impl GlobalModalsView {
             self.poll_allow_add = true;
             self.poll_hide_voters = false;
             self.poll_anonymous = false;
+            self.poll_expire_hours = 0;
             self.poll_question_input
                 .update(cx, |inp, cx| inp.set_value("", window, cx));
             while self.poll_option_inputs.len() > 2 {
@@ -956,7 +961,47 @@ impl GlobalModalsView {
         let st_create = self.store.clone();
         let allow_multi = self.poll_allow_multi;
         let allow_add = self.poll_allow_add;
-        let is_anon = self.poll_anonymous || self.poll_hide_voters;
+        let hide_preview = self.poll_hide_voters;
+        let is_anon = self.poll_anonymous;
+        let expire_hours = self.poll_expire_hours;
+
+        let mut expire_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+        for (vi_l, en_l, hrs) in [
+            ("Không hạn", "No expiry", 0i64),
+            ("1 giờ", "1h", 1),
+            ("24 giờ", "24h", 24),
+            ("3 ngày", "3 days", 72),
+            ("7 ngày", "7 days", 168),
+        ] {
+            let active = expire_hours == hrs;
+            let view_exp = cx.entity().clone();
+            expire_chips = expire_chips.child(
+                div()
+                    .id(SharedString::from(format!("cpoll-exp-{hrs}")))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(if active { pal.accent_soft } else { pal.surface2 })
+                    .border_1()
+                    .border_color(if active { pal.accent } else { pal.border })
+                    .text_size(px(11.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active { pal.accent_fg } else { pal.text2 })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(move |_, _, cx| {
+                        view_exp.update(cx, |this, cx| {
+                            this.poll_expire_hours = hrs;
+                            cx.notify();
+                        });
+                    })
+                    .child(t(lang, vi_l, en_l)),
+            );
+        }
 
         let card = div()
             .w(px(460.0))
@@ -1035,6 +1080,21 @@ impl GlobalModalsView {
                     ))
                     .child(
                         div()
+                            .pt(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text2)
+                                    .child(t(lang, "Thời hạn bình chọn", "Poll expiration")),
+                            )
+                            .child(expire_chips),
+                    )
+                    .child(
+                        div()
                             .pt(px(10.0))
                             .border_t_1()
                             .border_color(pal.border)
@@ -1064,14 +1124,21 @@ impl GlobalModalsView {
                                     false,
                                     pal,
                                     move |_, cx| {
-                                        social_actions::poll_create_now(
+                                        let expired_time = if expire_hours > 0 {
+                                            now_ms() + expire_hours * 3_600 * 1_000
+                                        } else {
+                                            0
+                                        };
+                                        social_actions::poll_create_with_options(
                                             st_create.clone(),
                                             gid.clone(),
                                             q_val.clone(),
                                             opt_vals.clone(),
                                             allow_multi,
                                             allow_add,
+                                            hide_preview,
                                             is_anon,
+                                            expired_time,
                                             cx,
                                         );
                                     },
@@ -2186,6 +2253,7 @@ impl GlobalModalsView {
         name: String,
         lang: Lang,
         pal: Palette,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_leave = act == "leave";
         let is_disperse = act == "disperse";
@@ -2226,6 +2294,9 @@ impl GlobalModalsView {
         let st3 = self.store.clone();
         let st_ok = self.store.clone();
 
+        let silent_leave = self.leave_silent;
+        let view_silent = cx.entity().clone();
+
         let card = div()
             .w(px(460.0))
             .rounded(px(14.0))
@@ -2249,6 +2320,58 @@ impl GlobalModalsView {
                     .flex_col()
                     .gap(px(14.0))
                     .child(div().text_size(px(13.0)).text_color(pal.text2).child(desc))
+                    .when(is_leave, |el| {
+                        el.child(
+                            div()
+                                .id("confirm-leave-silent")
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .items_center()
+                                .gap(px(9.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    view_silent.update(cx, |this, cx| {
+                                        this.leave_silent = !this.leave_silent;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(render_check_box(silent_leave, pal))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.text)
+                                                .child(t(
+                                                    lang,
+                                                    "Rời nhóm trong im lặng",
+                                                    "Leave group silently",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(pal.muted)
+                                                .child(t(
+                                                    lang,
+                                                    "Không gửi thông báo rời nhóm cho thành viên khác",
+                                                    "Do not notify other members when leaving",
+                                                )),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .pt(px(10.0))
@@ -2290,10 +2413,11 @@ impl GlobalModalsView {
                                             cx,
                                         );
                                     } else if is_leave {
-                                        social_actions::group_leave_now(
+                                        social_actions::group_leave_with_options(
                                             st_ok.clone(),
                                             tid.clone(),
                                             name.clone(),
+                                            silent_leave,
                                             cx,
                                         );
                                     } else {
@@ -3856,7 +3980,7 @@ impl Render for GlobalModalsView {
             layers.push(self.render_hide_conv_modal(tid, name, lang, pal, window, cx));
         }
         if let Some((tid, act, name)) = confirm_thread_act {
-            layers.push(self.render_confirm_thread_modal(tid, act, name, lang, pal));
+            layers.push(self.render_confirm_thread_modal(tid, act, name, lang, pal, cx));
         }
         if let Some(uid) = add_to_group_for {
             layers.push(self.render_add_to_group_modal(uid, lang, pal, cx));

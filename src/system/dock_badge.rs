@@ -38,6 +38,7 @@
 //! Không cài method `Query` (protocol gốc khuyến nghị nhưng Dash-to-Dock lẫn
 //! hầu hết trình quản lý dock hiện đại đều chỉ lắng nghe tín hiệu `Update`).
 
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -128,7 +129,108 @@ fn publisher_loop() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn publisher_loop() {
+    use crate::system::tray;
+
+    let mut last: Option<i64> = None;
+    loop {
+        let count = tray::unread_total();
+        if should_emit(last, count) {
+            set_macos_dock_badge(count);
+            last = Some(count);
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_dock_badge(count: i64) {
+    use std::ffi::{CString, c_char, c_void};
+
+    extern "C" {
+        static mut _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+        fn objc_msgSend();
+    }
+
+    extern "C" fn apply_badge_on_main(ctx: *mut c_void) {
+        let label_opt = unsafe { Box::from_raw(ctx as *mut Option<CString>) };
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_ptr: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_char,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let msg_void_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            let app_cls = objc_getClass(c"NSApplication".as_ptr());
+            if !app_cls.is_null() {
+                let app = msg0(app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+                if !app.is_null() {
+                    let tile = msg0(app, sel_registerName(c"dockTile".as_ptr()));
+                    if !tile.is_null() {
+                        let ns_label = match label_opt.as_deref() {
+                            Some(cstr) => {
+                                let str_cls = objc_getClass(c"NSString".as_ptr());
+                                if !str_cls.is_null() {
+                                    msg_ptr(
+                                        str_cls,
+                                        sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                                        cstr.as_ptr(),
+                                    )
+                                } else {
+                                    std::ptr::null_mut()
+                                }
+                            }
+                            None => std::ptr::null_mut(),
+                        };
+                        msg_void_ptr(
+                            tile,
+                            sel_registerName(c"setBadgeLabel:".as_ptr()),
+                            ns_label,
+                        );
+                    }
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+        }
+    }
+
+    let (clamped, visible) = badge_state(count);
+    let label_cstr = if visible {
+        let s = if clamped > 99 {
+            "99+".to_string()
+        } else {
+            clamped.to_string()
+        };
+        CString::new(s).ok()
+    } else {
+        None
+    };
+    let boxed = Box::into_raw(Box::new(label_cstr)) as *mut c_void;
+    unsafe {
+        dispatch_async_f(
+            std::ptr::addr_of_mut!(_dispatch_main_q),
+            boxed,
+            apply_badge_on_main,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn publisher_loop() {}
 
 /// Watcher resync: nghe dock bật lại (`com.canonical.Unity` có owner mới) và

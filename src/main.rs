@@ -25,10 +25,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    px, size, App, AppContext, AsyncApp, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds,
-    WindowDecorations, WindowHandle, WindowOptions,
+    actions, px, size, App, AppContext, AsyncApp, Bounds, Entity, KeyBinding, Menu, MenuItem,
+    OsAction, QuitMode, TitlebarOptions, WindowBounds, WindowDecorations, WindowHandle,
+    WindowOptions,
 };
 use gpui_component::Root;
+
+actions!(zalux, [AppQuit, OpenSettings, CloseActiveWindow]);
 
 fn detect_display_hz(cx: &App) -> u32 {
     cx.primary_display()
@@ -391,6 +394,58 @@ fn main() {
         let store = cx.new(|_| app::AppStore::new());
         let initial_theme = store.read(cx).shell_settings.theme.clone();
         ui::theme::sync_gpui_component_theme(&initial_theme, None, cx);
+
+        // Register native application menu bar and standard macOS shortcuts (`Cmd+Q`, `Cmd+,`, `Cmd+W`).
+        #[cfg(target_os = "macos")]
+        {
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", AppQuit, None),
+                KeyBinding::new("cmd-,", OpenSettings, None),
+                KeyBinding::new("cmd-w", CloseActiveWindow, None),
+            ]);
+            cx.set_menus(vec![
+                Menu::new("Zalux").items([
+                    MenuItem::action("Settings…", OpenSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Zalux", AppQuit),
+                ]),
+                Menu::new("Edit").items([
+                    MenuItem::os_action("Undo", gpui_component::input::Undo, OsAction::Undo),
+                    MenuItem::os_action("Redo", gpui_component::input::Redo, OsAction::Redo),
+                    MenuItem::separator(),
+                    MenuItem::os_action("Cut", gpui_component::input::Cut, OsAction::Cut),
+                    MenuItem::os_action("Copy", gpui_component::input::Copy, OsAction::Copy),
+                    MenuItem::os_action("Paste", gpui_component::input::Paste, OsAction::Paste),
+                    MenuItem::os_action(
+                        "Select All",
+                        gpui_component::input::SelectAll,
+                        OsAction::SelectAll,
+                    ),
+                ]),
+                Menu::new("Window").items([MenuItem::action("Close Window", CloseActiveWindow)]),
+            ]);
+            let store_quit = store.clone();
+            cx.on_action(move |_: &AppQuit, cx| {
+                store_quit.update(cx, |_, cx| {
+                    cx.emit(app::AppEvent::QuitApp);
+                });
+            });
+            let store_settings = store.clone();
+            cx.on_action(move |_: &OpenSettings, cx| {
+                store_settings.update(cx, |s, cx| {
+                    if s.logged_in {
+                        s.settings_open = true;
+                        s.sticker_open = false;
+                        cx.notify();
+                    }
+                });
+            });
+            cx.on_action(move |_: &CloseActiveWindow, cx| {
+                if let Some(win) = cx.active_window() {
+                    let _ = win.update(cx, |_, window, _| window.remove_window());
+                }
+            });
+        }
 
         let main_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
         let reopening_main: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));

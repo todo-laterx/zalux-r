@@ -335,6 +335,33 @@ pub fn poll_create_now(
     is_anonymous: bool,
     cx: &mut App,
 ) {
+    poll_create_with_options(
+        store,
+        group_id,
+        question,
+        options,
+        allow_multi,
+        allow_add,
+        false,
+        is_anonymous,
+        0,
+        cx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn poll_create_with_options(
+    store: Entity<AppStore>,
+    group_id: String,
+    question: String,
+    options: Vec<String>,
+    allow_multi: bool,
+    allow_add: bool,
+    hide_preview: bool,
+    is_anonymous: bool,
+    expired_time: i64,
+    cx: &mut App,
+) {
     let (logged_in, sess_gen) = {
         let s = store.read(cx);
         (s.logged_in, s.session_gen)
@@ -372,9 +399,9 @@ pub fn poll_create_now(
                 &clean_opts,
                 allow_multi,
                 allow_add,
-                false,
+                hide_preview,
                 is_anonymous,
-                0,
+                expired_time,
             )
             .await
         })
@@ -1535,6 +1562,16 @@ pub fn group_kick_member_now(
 }
 
 pub fn group_leave_now(store: Entity<AppStore>, gid: String, name: String, cx: &mut App) {
+    group_leave_with_options(store, gid, name, false, cx);
+}
+
+pub fn group_leave_with_options(
+    store: Entity<AppStore>,
+    gid: String,
+    name: String,
+    silent: bool,
+    cx: &mut App,
+) {
     let (logged_in, sess_gen) = {
         let s = store.read(cx);
         (s.logged_in, s.session_gen)
@@ -1544,7 +1581,7 @@ pub fn group_leave_now(store: Entity<AppStore>, gid: String, name: String, cx: &
     }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let gid_bg = gid.clone();
-        let res = spawn_bg(async move { api::group_leave(&gid_bg, false).await }).await;
+        let res = spawn_bg(async move { api::group_leave(&gid_bg, silent).await }).await;
         match res {
             Ok(Ok(())) => {
                 let valid = store.update(cx, |s, cx| {
@@ -2567,6 +2604,67 @@ pub fn reminder_now(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
+pub fn reminder_create_with_emoji(
+    store: Entity<AppStore>,
+    tid: String,
+    title: String,
+    delay_mins: i64,
+    emoji: String,
+    cx: &mut App,
+) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        store.update(cx, |s, cx| {
+            let lang = s.lang();
+            s.show_toast(
+                t(lang, "Nhập nội dung nhắc hẹn", "Enter reminder content"),
+                true,
+                cx,
+            );
+        });
+        return;
+    }
+    let start_ms = crate::system::unix_ms() + delay_mins.max(1) * 60_000;
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let tid_bg = tid.clone();
+        let res = spawn_bg(async move {
+            api::reminder_create_with_emoji(&tid_bg, &title, start_ms, &emoji).await?;
+            Ok::<Vec<api::Reminder>, String>(api::reminders(&tid_bg).await)
+        })
+        .await;
+        match res {
+            Ok(Ok(list)) => {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
+                    let lang = s.lang();
+                    s.reminder_title.clear();
+                    if s.active.as_deref() == Some(tid.as_str()) {
+                        s.reminders = list;
+                    }
+                    s.show_toast(t(lang, "Đã tạo nhắc hẹn", "Reminder created"), false, cx);
+                    true
+                });
+                if valid {
+                    let st = store.clone();
+                    cx.update(|cx| load_notifications_now(st, cx));
+                }
+            }
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
+        }
+    })
+    .detach();
+}
+
 pub fn reminder_remove_now(store: Entity<AppStore>, rid: String, cx: &mut App) {
     let (sess_gen, tid_opt) = {
         let s = store.read(cx);
@@ -2700,6 +2798,37 @@ pub fn todo_create_now(
     tid: Option<String>,
     cx: &mut App,
 ) {
+    let (logged_in, me) = {
+        let s = store.read(cx);
+        (s.logged_in, s.my_uid.clone())
+    };
+    if !logged_in {
+        return;
+    }
+    let content = content.trim().to_string();
+    if content.is_empty() {
+        store.update(cx, |s, cx| {
+            let lang = s.lang();
+            s.show_toast(
+                t(lang, "Nhập nội dung công việc", "Enter task content"),
+                true,
+                cx,
+            );
+        });
+        return;
+    }
+    let assignees = if me.is_empty() { vec![] } else { vec![me] };
+    todo_create_with_options(store, content, assignees, 0, tid, cx);
+}
+
+pub fn todo_create_with_options(
+    store: Entity<AppStore>,
+    content: String,
+    assignees: Vec<String>,
+    due_ms: i64,
+    tid: Option<String>,
+    cx: &mut App,
+) {
     let (logged_in, sess_gen, me) = {
         let s = store.read(cx);
         (s.logged_in, s.session_gen, s.my_uid.clone())
@@ -2719,11 +2848,16 @@ pub fn todo_create_now(
         });
         return;
     }
-    let assignees = if me.is_empty() { vec![] } else { vec![me] };
+    let final_assignees = if assignees.is_empty() && !me.is_empty() {
+        vec![me]
+    } else {
+        assignees
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let res =
-            spawn_bg(async move { api::todo_create(&content, &assignees, 0, tid.as_deref()).await })
-                .await;
+        let res = spawn_bg(async move {
+            api::todo_create(&content, &final_assignees, due_ms, tid.as_deref()).await
+        })
+        .await;
         match res {
             Ok(Ok(())) => {
                 let valid = store.update(cx, |s, cx| {

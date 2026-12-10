@@ -2222,10 +2222,30 @@ pub fn send_text_payload(
         sync_thread_preview_in_store(s, &tid, &text, ts);
         cx.notify();
 
-        Some((s.session_gen, tid, text, quote, rich_styles, pending_id))
+        let is_group_thread = s.threads.iter().any(|t| t.id == tid && t.group);
+        let mentions = if is_group_thread {
+            let members = if s.group_info.id == tid {
+                s.group_info.members.as_slice()
+            } else {
+                &[]
+            };
+            build_group_mentions_json(&text, members)
+        } else {
+            None
+        };
+
+        Some((
+            s.session_gen,
+            tid,
+            text,
+            quote,
+            mentions,
+            rich_styles,
+            pending_id,
+        ))
     });
 
-    let Some((sess_gen, tid, text, quote, rich_styles, pending_id)) = prepared else {
+    let Some((sess_gen, tid, text, quote, mentions, rich_styles, pending_id)) = prepared else {
         return;
     };
 
@@ -2238,11 +2258,19 @@ pub fn send_text_payload(
         let tid_bg = tid.clone();
         let text_bg = text.clone();
         let (sent_res, quote_fallback_used) = spawn_bg(async move {
-            if let Some(styles) = rich_styles {
-                match api::send_text_styled(&tid_bg, &text_bg, quote.clone(), Some(styles)).await {
+            if rich_styles.is_some() || mentions.is_some() {
+                match api::send_text_full(
+                    &tid_bg,
+                    &text_bg,
+                    quote.clone(),
+                    mentions.clone(),
+                    rich_styles.clone(),
+                )
+                .await
+                {
                     Ok(ids) => (Ok(ids), false),
                     Err(_) if quote.is_some() => (
-                        api::send_text_styled(&tid_bg, &text_bg, None, None).await,
+                        api::send_text_full(&tid_bg, &text_bg, None, mentions, rich_styles).await,
                         true,
                     ),
                     Err(e) => (Err(e), false),
@@ -3375,6 +3403,15 @@ pub fn recall_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
 }
 
 pub fn delete_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
+    delete_msg_inner(store, idx, true, cx);
+}
+
+/// Delete a group message for everyone (`onlyMe = 0` on `/api/group/deletemsg`).
+pub fn delete_msg_for_all(store: Entity<AppStore>, idx: usize, cx: &mut App) {
+    delete_msg_inner(store, idx, false, cx);
+}
+
+fn delete_msg_inner(store: Entity<AppStore>, idx: usize, for_me: bool, cx: &mut App) {
     let (sess_gen, tid, targets) = {
         let s = store.read(cx);
         if !s.logged_in {
@@ -3384,6 +3421,9 @@ pub fn delete_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             return;
         };
         let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
+        if !for_me && !is_group {
+            return;
+        }
         let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
         let mut targets: Vec<(String, String, String)> = Vec::new();
         for i in run {
@@ -3408,7 +3448,12 @@ pub fn delete_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             let mut ok = 0usize;
             let mut last_err: Option<String> = None;
             for (mid, cid, owner_uid) in targets {
-                match api::delete_for_me(&tid_bg, &mid, &cid, &owner_uid).await {
+                let r = if for_me {
+                    api::delete_for_me(&tid_bg, &mid, &cid, &owner_uid).await
+                } else {
+                    api::delete_for_all(&tid_bg, &mid, &cid, &owner_uid).await
+                };
+                match r {
                     Ok(()) => ok += 1,
                     Err(e) => last_err = Some(e),
                 }
@@ -5645,5 +5690,128 @@ pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &
             });
         })
         .detach();
+    }
+}
+
+/// Resolve structured Zalo group `mentionInfo` spans (`[{uid, pos, len, type}]` in UTF-16 code
+/// units) for `@All` / `@Mọi người` (`uid = "-1", type = 1`) and `@<MemberName>` (`type = 0`).
+pub(crate) fn build_group_mentions_json(
+    text: &str,
+    members: &[api::GroupMember],
+) -> Option<serde_json::Value> {
+    if !text.contains('@') {
+        return None;
+    }
+    let mut sorted: Vec<(&str, &str)> = members
+        .iter()
+        .filter_map(|m| {
+            let name = m.name.trim();
+            let uid = m.uid.trim();
+            (!name.is_empty() && !uid.is_empty()).then_some((name, uid))
+        })
+        .collect();
+    sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    let is_before_ok = |idx: usize| -> bool {
+        if idx == 0 {
+            return true;
+        }
+        text[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    };
+    let is_after_ok = |end: usize| -> bool {
+        if end >= text.len() {
+            return true;
+        }
+        text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    };
+
+    let mut items = Vec::new();
+    let mut scan = 0usize;
+    while let Some(rel) = text[scan..].find('@') {
+        let at_idx = scan + rel;
+        if !is_before_ok(at_idx) {
+            scan = at_idx + 1;
+            continue;
+        }
+        let after_at = at_idx + 1;
+        let rest = &text[after_at..];
+
+        let mut matched: Option<(usize, &str, i32)> = None;
+        for &(name, uid) in &sorted {
+            if rest.starts_with(name) {
+                let end_b = after_at + name.len();
+                if is_after_ok(end_b) {
+                    matched = Some((end_b, uid, 0));
+                    break;
+                }
+            }
+        }
+        for all_tok in ["Mọi người", "All", "all"] {
+            if rest.len() >= all_tok.len()
+                && rest.is_char_boundary(all_tok.len())
+                && rest[..all_tok.len()].eq_ignore_ascii_case(all_tok)
+            {
+                let end_b = after_at + all_tok.len();
+                let better = matched.as_ref().is_none_or(|(m_end, _, _)| end_b > *m_end);
+                if better && is_after_ok(end_b) {
+                    matched = Some((end_b, "-1", 1));
+                }
+            }
+        }
+
+        if let Some((end_b, uid, kind)) = matched {
+            let pos_u16 = text[..at_idx].encode_utf16().count();
+            let len_u16 = text[at_idx..end_b].encode_utf16().count();
+            items.push(json!({
+                "uid": uid,
+                "pos": pos_u16,
+                "len": len_u16,
+                "type": kind,
+            }));
+            scan = end_b;
+        } else {
+            scan = after_at;
+        }
+    }
+
+    if items.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Array(items))
+    }
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::build_group_mentions_json;
+    use crate::api::GroupMember;
+
+    #[test]
+    fn builds_utf16_group_mentions_for_all_and_members() {
+        let members = vec![GroupMember {
+            uid: "222".into(),
+            name: "Nguyễn Toàn".into(),
+            avatar: String::new(),
+            admin: false,
+            global: String::new(),
+        }];
+        let txt = "😄 @All họp với @Nguyễn Toàn nhé";
+        let res = build_group_mentions_json(txt, &members).expect("mentions");
+        let arr = res.as_array().expect("array");
+        assert_eq!(arr.len(), 2);
+        // '😄' is 2 UTF-16 code units + ' ' is 1 -> pos = 3
+        assert_eq!(arr[0]["uid"], "-1");
+        assert_eq!(arr[0]["type"], 1);
+        assert_eq!(arr[0]["pos"], 3);
+        assert_eq!(arr[0]["len"], 4);
+        assert_eq!(arr[1]["uid"], "222");
+        assert_eq!(arr[1]["type"], 0);
+        assert_eq!(arr[1]["len"], "@Nguyễn Toàn".encode_utf16().count());
     }
 }

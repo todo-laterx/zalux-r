@@ -230,6 +230,10 @@ pub struct GroupSettings {
     pub join_appr: bool,
     /// Chỉ trưởng/phó nhóm mới được thêm thành viên (`addMemberOnly == 1`).
     pub add_member_only: bool,
+    /// Block banned/removed members from rejoining (`bannFeature == 1`).
+    pub bann_feature: bool,
+    /// Hide sensitive media in group (`dirtyMedia == 1`).
+    pub dirty_media: bool,
     /// Cho phép dùng link tham gia nhóm (`enableLink == 1`).
     pub enable_link: bool,
 }
@@ -246,6 +250,8 @@ impl GroupSettings {
             "lockSendMsg": self.lock_send_msg,
             "joinAppr": self.join_appr,
             "addMemberOnly": self.add_member_only,
+            "bannFeature": self.bann_feature,
+            "dirtyMedia": self.dirty_media,
         })
     }
 }
@@ -2757,8 +2763,19 @@ pub async fn send_text_styled(
     quote: Option<Value>,
     styles: Option<Value>,
 ) -> Result<(String, String), String> {
+    send_text_full(tid, text, quote, None, styles).await
+}
+
+/// Send text with optional quote, structured group mentions (`mentionInfo`), and RTF styles.
+pub async fn send_text_full(
+    tid: &str,
+    text: &str,
+    quote: Option<Value>,
+    mentions: Option<Value>,
+    styles: Option<Value>,
+) -> Result<(String, String), String> {
     let v = core()
-        .send_text_with_styles(tid, text, quote, None, styles)
+        .send_text_with_styles(tid, text, quote, mentions, styles)
         .await?;
     invalidate_thread_msg_cache(tid);
     Ok(sent_ids(&v))
@@ -3004,6 +3021,23 @@ pub async fn delete_for_me(
 ) -> Result<(), String> {
     let res = core()
         .delete_message(tid, mid, cid, owner_uid, true)
+        .await
+        .map(|_| ());
+    if res.is_ok() {
+        invalidate_thread_msg_cache(tid);
+    }
+    res
+}
+
+/// Delete a group message for all participants (`onlyMe = 0` on `/api/group/deletemsg`).
+pub async fn delete_for_all(
+    tid: &str,
+    mid: &str,
+    cid: &str,
+    owner_uid: &str,
+) -> Result<(), String> {
+    let res = core()
+        .delete_message(tid, mid, cid, owner_uid, false)
         .await
         .map(|_| ());
     if res.is_ok() {
@@ -5274,6 +5308,8 @@ pub async fn group_info(tid: &str) -> GroupInfo {
             lock_send_msg: bool_of(s, "lockSendMsg"),
             join_appr: bool_of(s, "joinAppr"),
             add_member_only: bool_of(s, "addMemberOnly"),
+            bann_feature: bool_of(s, "bannFeature"),
+            dirty_media: bool_of(s, "dirtyMedia"),
             enable_link: bool_of(s, "enableLink"),
         };
         GroupInfo {
@@ -5471,8 +5507,18 @@ pub async fn reminder_create(tid: &str, title: &str) -> Result<(), String> {
 }
 
 pub async fn reminder_create_at(tid: &str, title: &str, start_ms: i64) -> Result<(), String> {
+    reminder_create_with_emoji(tid, title, start_ms, "⏰").await
+}
+
+pub async fn reminder_create_with_emoji(
+    tid: &str,
+    title: &str,
+    start_ms: i64,
+    emoji: &str,
+) -> Result<(), String> {
+    let icon = if emoji.trim().is_empty() { "⏰" } else { emoji.trim() };
     core()
-        .reminder_create(tid, title, start_ms, "⏰")
+        .reminder_create(tid, title, start_ms, icon)
         .await
         .map(|_| ())
 }

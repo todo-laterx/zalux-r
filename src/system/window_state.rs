@@ -88,6 +88,34 @@ pub fn default_quick_replies() -> Vec<String> {
     ]
 }
 
+/// Saved slash-command quick message template (`/<shortcut>` in chat composer).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickMessageItem {
+    pub shortcut: String,
+    pub text: String,
+}
+
+pub fn default_quick_messages() -> Vec<QuickMessageItem> {
+    vec![
+        QuickMessageItem {
+            shortcut: "chao".into(),
+            text: "Chào bạn, mình có thể giúp gì cho bạn?".into(),
+        },
+        QuickMessageItem {
+            shortcut: "ok".into(),
+            text: "Ok bạn, mình đã nhận thông tin nhé!".into(),
+        },
+        QuickMessageItem {
+            shortcut: "cho".into(),
+            text: "Bạn đợi mình kiểm tra một chút rồi phản hồi ngay nhé.".into(),
+        },
+        QuickMessageItem {
+            shortcut: "camon".into(),
+            text: "Cảm ơn bạn nhiều nhé!".into(),
+        },
+    ]
+}
+
 /// Tuỳ chọn shell + Thiết lập Zalux — file `shell-settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -130,6 +158,8 @@ pub struct ShellSettings {
     pub quick_reply_enabled: bool,
     /// Tối đa 5 câu trả lời mẫu.
     pub quick_replies: Vec<String>,
+    /// Saved `/` slash-command chat quick messages (up to 30 items).
+    pub quick_messages: Vec<QuickMessageItem>,
     /// Cảm xúc mặc định khi click trái nút thả nhanh góc bong bóng.
     pub quick_react_default: String,
     /// Thanh cảm xúc cá nhân (1..=8 icon) khi chuột phải / bấm nút cảm xúc.
@@ -171,6 +201,7 @@ impl Default for ShellSettings {
             hide_seen: false,
             quick_reply_enabled: true,
             quick_replies: default_quick_replies(),
+            quick_messages: default_quick_messages(),
             quick_react_default: "/-heart".to_string(),
             quick_react_bar: default_quick_react_bar(),
             download_dir: String::new(),
@@ -272,6 +303,42 @@ impl ShellSettings {
                             .filter(|s| !s.is_empty())
                             .take(5)
                             .collect();
+                    }
+                }
+                "quick_messages" => {
+                    if let Some(arr) = v.as_array() {
+                        let mut next = Vec::new();
+                        for item in arr {
+                            let sc = item
+                                .get("shortcut")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .trim_start_matches('/')
+                                .chars()
+                                .filter(|c| !c.is_whitespace())
+                                .take(24)
+                                .collect::<String>()
+                                .to_lowercase();
+                            let txt = item
+                                .get("text")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .chars()
+                                .take(500)
+                                .collect::<String>();
+                            if !sc.is_empty() && !txt.is_empty() {
+                                next.push(QuickMessageItem {
+                                    shortcut: sc,
+                                    text: txt,
+                                });
+                            }
+                            if next.len() >= 30 {
+                                break;
+                            }
+                        }
+                        out.quick_messages = next;
                     }
                 }
                 "quick_react_default" => {
@@ -424,6 +491,19 @@ fn settings_mutex() -> &'static std::sync::Mutex<ShellSettings> {
                 } else if exists {
                     // Nếu người dùng di chuyển thư mục Portable .exe, tự cập nhật lại đường dẫn Run key.
                     sync_autostart(true);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                let plist = home
+                    .join("Library")
+                    .join("LaunchAgents")
+                    .join("io.zalux.ZaluxR.plist");
+                let exists = plist.is_file();
+                if st.autostart != exists {
+                    st.autostart = exists;
                 }
             }
         }
@@ -831,6 +911,7 @@ mod tests {
             hide_seen: true,
             quick_reply_enabled: true,
             quick_replies: vec!["Đang bận".into()],
+            quick_messages: default_quick_messages(),
             quick_react_default: "/-heart".into(),
             quick_react_bar: default_quick_react_bar(),
             download_dir: String::new(),
@@ -838,7 +919,7 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 22);
+        assert_eq!(obj.len(), 23);
         assert_eq!(v["theme"], "light");
         assert_eq!(v["lang"], "en");
         assert_eq!(v["font_size"], "lg");

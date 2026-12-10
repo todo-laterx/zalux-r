@@ -4020,6 +4020,17 @@ fn merge_call_content(old: &str, new: &str) -> String {
                    AND COALESCE(c.hidden, 0) = 0
                  ORDER BY m.ts DESC LIMIT 800"
             }
+            "starred" => {
+                "SELECT m.thread_id, m.direction, m.sender, m.text, m.ts, m.msg_type, m.msg_id, m.cli_msg_id, COALESCE(m.content, ''), COALESCE(m.reactions, '')
+                 FROM messages m
+                 LEFT JOIN conversations c ON c.id = m.thread_id
+                 WHERE COALESCE(m.starred, 0) = 1
+                   AND COALESCE(m.msg_type, '') != 'chat.delete'
+                   AND COALESCE(m.trashed, 0) = 0
+                   AND COALESCE(m.hidden, 0) = 0
+                   AND COALESCE(c.hidden, 0) = 0
+                 ORDER BY m.ts DESC LIMIT 500"
+            }
             _ => return Ok(Vec::new()),
         };
 
@@ -4051,6 +4062,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                     let by_content = content_mentions_uid(&content, uid);
                     by_text || by_content
                 }
+                "starred" => true,
                 _ => false,
             };
             if !matched {

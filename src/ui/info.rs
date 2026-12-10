@@ -273,7 +273,7 @@ fn render_cover_scrim(pal: Palette) -> AnyElement {
 /// Nền gradient êm dịu khi không có ảnh bìa (hoặc dùng cho thẻ Nhóm — không lấy avatar làm nền).
 fn render_clean_header_gradient(pal: Palette, h_px: f32) -> gpui::Div {
     let top_col = if pal.is_dark {
-        hex(0x162640)
+        hex(0x243043)
     } else {
         hex(0xdcebff)
     };
@@ -3572,7 +3572,7 @@ pub fn render_person_card(
             .flex_shrink_0()
             .rounded_t(px(13.0))
             .overflow_hidden()
-            .bg(if pal.is_dark { hex(0x13223b) } else { hex(0xdbeafe) })
+            .bg(if pal.is_dark { hex(0x232d40) } else { hex(0xdbeafe) })
             .cursor_pointer()
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();

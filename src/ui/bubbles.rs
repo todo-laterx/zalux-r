@@ -1296,7 +1296,7 @@ pub fn render_message_row(
                         .py(px(3.5))
                         .rounded_full()
                         .bg(if pal.is_dark {
-                            hexa(0x161d2b, 0.90)
+                            pal.surface
                         } else {
                             hexa(0x0f172a, 0.08)
                         })
@@ -2365,7 +2365,7 @@ fn render_quote_block(
         .py(px(5.0))
         .rounded(px(8.0))
         .bg(if pal.is_dark {
-            hexa(0x000000, 0.24)
+            hexa(0x0d121a, 0.22)
         } else {
             hexa(0x0f172a, 0.05)
         })
@@ -2374,7 +2374,7 @@ fn render_quote_block(
         .cursor_pointer()
         .hover(move |s| {
             s.bg(if pal.is_dark {
-                hexa(0x000000, 0.36)
+                hexa(0x0d121a, 0.34)
             } else {
                 hexa(0x0f172a, 0.09)
             })
@@ -3536,13 +3536,13 @@ fn render_file_bubble(
         .p(px(9.0))
         .rounded(px(11.0))
         .bg(if pal.is_dark {
-            hexa(0x0b0f17, 0.55)
+            pal.bg2
         } else {
             pal.surface2
         })
         .border_1()
         .border_color(if has_local {
-            hexa(0x22c55e, 0.35)
+            hexa(0x45b87b, 0.35)
         } else {
             pal.border_strong
         })
@@ -4301,12 +4301,12 @@ fn render_zinstant_bank_bubble(
                 .p(px(10.0))
                 .rounded(px(11.0))
                 .bg(if pal.is_dark {
-                    hexa(0x0b1628, 0.72)
+                    hexa(0x1f2b3f, 0.85)
                 } else {
                     hex(0xeff6ff)
                 })
                 .border_1()
-                .border_color(hexa(0x0068ff, if pal.is_dark { 0.30 } else { 0.22 }))
+                .border_color(hexa(0x3d82e0, if pal.is_dark { 0.26 } else { 0.22 }))
                 .flex()
                 .items_center()
                 .gap(px(10.0))
@@ -4417,8 +4417,8 @@ fn render_bank_card(
     let card_bg = if pal.is_dark {
         linear_gradient(
             150.0,
-            linear_color_stop(hexa(0x0c1b33, 0.92), 0.0),
-            linear_color_stop(hexa(0x0a1324, 0.96), 1.0),
+            linear_color_stop(hexa(0x222e42, 0.96), 0.0),
+            linear_color_stop(hexa(0x1c2536, 0.98), 1.0),
         )
     } else {
         linear_gradient(
@@ -5381,13 +5381,13 @@ fn render_system_note(
         .py(px(5.0))
         .rounded_full()
         .bg(if pal.is_dark {
-            hexa(0x161d2b, 0.82)
+            pal.surface
         } else {
             hexa(0xffffff, 0.92)
         })
         .border_1()
         .border_color(if pal.is_dark {
-            hexa(0xffffff, 0.06)
+            pal.line_soft
         } else {
             hexa(0x0f172a, 0.07)
         })

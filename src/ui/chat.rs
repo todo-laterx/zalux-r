@@ -1063,7 +1063,7 @@ impl ChatPaneView {
                                 .text_color(if typing {
                                     pal.accent_fg
                                 } else if is_online {
-                                    if pal.is_dark { hex(0x8be8ae) } else { pal.green }
+                                    pal.green
                                 } else {
                                     pal.muted
                                 })
@@ -1773,12 +1773,8 @@ impl ChatPaneView {
 
         // Danh sách tin ghim xổ nổi đặt đè trên `stream_stage` để KHÔNG đẩy luồng tin nhắn xuống.
         let dropdown = if self.pinned_expanded && count > 1 {
-            let drop_bg = if pal.is_dark { hex(0x0d131f) } else { pal.surface };
-            let drop_border = if pal.is_dark {
-                hexa(0x94b2e0, 0.22)
-            } else {
-                pal.border_strong
-            };
+            let drop_bg = pal.surface;
+            let drop_border = pal.border_strong;
             let mut drop = div()
                 .id("pinned-expanded-list")
                 .absolute()

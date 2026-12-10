@@ -1221,7 +1221,7 @@ impl SidebarView {
                         .px(px(8.0))
                         .py(px(4.0))
                         .rounded_full()
-                        .bg(hexa(0xf59e0b, 0.16))
+                        .bg(hexa(0xd49a45, 0.15))
                         .border_1()
                         .border_color(hexa(0xf59e0b, 0.36))
                         .text_size(px(11.5))
@@ -4513,9 +4513,7 @@ fn render_thread_row(
 
     // Hàng 1: Tên (13.5px) + OA/Ghim + Thời gian (10.5px faint) khớp 1:1 `.tname`/`.ttime` trên `main`
     let name_color = if (active || has_unread) && pal.is_dark {
-        hex(0xffffff)
-    } else if pal.is_dark {
-        hex(0xdde6f5)
+        hex(0xe2e8f2)
     } else {
         pal.text
     };
@@ -4545,7 +4543,7 @@ fn render_thread_row(
                 .px(px(4.0))
                 .py(px(1.0))
                 .rounded(px(4.0))
-                .bg(hexa(0xf59e0b, 0.16))
+                .bg(hexa(0xd49a45, 0.15))
                 .text_size(px(9.5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(pal.amber)
@@ -4916,7 +4914,7 @@ fn render_strangers_group_row(
                     div()
                         .size(px(44.0))
                         .rounded_full()
-                        .bg(hexa(0xf59e0b, 0.16))
+                        .bg(hexa(0xd49a45, 0.15))
                         .border_1()
                         .border_color(hexa(0xf59e0b, 0.35))
                         .flex()

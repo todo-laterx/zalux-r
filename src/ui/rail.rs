@@ -75,17 +75,17 @@ fn rail_nav_btn(
                     pal.rail_active
                 },
                 if pal.is_dark {
-                    hexa(0x3f9bff, 0.42)
+                    hexa(0x5897ee, 0.34)
                 } else {
                     hexa(0xffffff, 0.34)
                 },
                 if pal.is_dark {
-                    hex(0xffffff)
+                    pal.accent_ink
                 } else {
                     hex(0xffffff)
                 },
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.24)
+                    hexa(0x3d82e0, 0.24)
                 } else {
                     pal.rail_active
                 },
@@ -93,12 +93,12 @@ fn rail_nav_btn(
         } else {
             (
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.09)
+                    hexa(0x3d82e0, 0.10)
                 } else {
                     hexa(0xffffff, 0.14)
                 },
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.18)
+                    hexa(0x5897ee, 0.18)
                 } else {
                     hexa(0xffffff, 0.24)
                 },
@@ -108,7 +108,7 @@ fn rail_nav_btn(
                     hex(0xffffff)
                 },
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.22)
+                    hexa(0x3d82e0, 0.20)
                 } else {
                     hexa(0xffffff, 0.22)
                 },
@@ -118,7 +118,7 @@ fn rail_nav_btn(
         (
             pal.rail_active,
             if pal.is_dark {
-                hexa(0x3f9bff, 0.28)
+                hexa(0x5897ee, 0.26)
             } else {
                 hexa(0xffffff, 0.24)
             },
@@ -489,13 +489,17 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                 pal.rail_active
             },
             if pal.is_dark {
-                hexa(0x3f9bff, 0.42)
+                hexa(0x5897ee, 0.34)
             } else {
                 hexa(0xffffff, 0.34)
             },
-            hex(0xffffff),
             if pal.is_dark {
-                hexa(0x0b7cff, 0.24)
+                pal.accent_ink
+            } else {
+                hex(0xffffff)
+            },
+            if pal.is_dark {
+                hexa(0x3d82e0, 0.24)
             } else {
                 pal.rail_active
             },
@@ -503,12 +507,12 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     } else {
         (
             if pal.is_dark {
-                hexa(0x0b7cff, 0.09)
+                hexa(0x3d82e0, 0.10)
             } else {
                 hexa(0xffffff, 0.14)
             },
             if pal.is_dark {
-                hexa(0x0b7cff, 0.18)
+                hexa(0x5897ee, 0.18)
             } else {
                 hexa(0xffffff, 0.24)
             },
@@ -518,7 +522,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                 hex(0xffffff)
             },
             if pal.is_dark {
-                hexa(0x0b7cff, 0.22)
+                hexa(0x3d82e0, 0.20)
             } else {
                 hexa(0xffffff, 0.22)
             },

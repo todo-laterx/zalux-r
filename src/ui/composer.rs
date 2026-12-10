@@ -2321,7 +2321,7 @@ impl Render for ComposerView {
             .border_1()
             .border_color(if is_focused {
                 if pal.is_dark {
-                    hexa(0x3b9eff, 0.80)
+                    hexa(0x5897ee, 0.62)
                 } else {
                     pal.accent
                 }
@@ -2331,25 +2331,25 @@ impl Render for ComposerView {
             .shadow(if is_focused {
                 vec![
                     BoxShadow {
-                        color: hexa(0x0b7cff, if pal.is_dark { 0.30 } else { 0.18 }),
+                        color: hexa(0x3d82e0, if pal.is_dark { 0.20 } else { 0.16 }),
                         offset: point(px(0.0), px(0.0)),
-                        blur_radius: px(14.0),
+                        blur_radius: px(12.0),
                         spread_radius: px(1.0),
                         inset: false,
                     },
                     BoxShadow {
-                        color: hexa(0x000000, if pal.is_dark { 0.34 } else { 0.08 }),
+                        color: hexa(0x000000, if pal.is_dark { 0.22 } else { 0.08 }),
                         offset: point(px(0.0), px(4.0)),
-                        blur_radius: px(16.0),
+                        blur_radius: px(14.0),
                         spread_radius: px(0.0),
                         inset: false,
                     },
                 ]
             } else {
                 vec![BoxShadow {
-                    color: hexa(0x000000, if pal.is_dark { 0.32 } else { 0.08 }),
+                    color: hexa(0x000000, if pal.is_dark { 0.20 } else { 0.08 }),
                     offset: point(px(0.0), px(4.0)),
-                    blur_radius: px(16.0),
+                    blur_radius: px(14.0),
                     spread_radius: px(0.0),
                     inset: false,
                 }]
@@ -2463,13 +2463,13 @@ impl Render for ComposerView {
                 .rounded(px(10.0))
                 .bg(linear_gradient(
                     135.0,
-                    linear_color_stop(hex(0x1fa2ff), 0.0),
-                    linear_color_stop(hex(0x1d4ed8), 1.0),
+                    linear_color_stop(if pal.is_dark { hex(0x4488e6) } else { hex(0x1fa2ff) }, 0.0),
+                    linear_color_stop(if pal.is_dark { hex(0x2f69be) } else { hex(0x1d4ed8) }, 1.0),
                 ))
                 .border_1()
-                .border_color(hexa(0xffffff, 0.24))
+                .border_color(hexa(0xffffff, if pal.is_dark { 0.16 } else { 0.24 }))
                 .shadow(vec![BoxShadow {
-                    color: hexa(0x1479ff, if pal.is_dark { 0.42 } else { 0.28 }),
+                    color: hexa(0x2f69be, if pal.is_dark { 0.26 } else { 0.28 }),
                     offset: point(px(0.0), px(3.0)),
                     blur_radius: px(10.0),
                     spread_radius: px(0.0),
@@ -2480,11 +2480,17 @@ impl Render for ComposerView {
                 .justify_center()
                 .flex_shrink_0()
                 .cursor_pointer()
-                .hover(|s| {
+                .hover(move |s| {
                     s.bg(linear_gradient(
                         135.0,
-                        linear_color_stop(hex(0x38b6ff), 0.0),
-                        linear_color_stop(hex(0x2563eb), 1.0),
+                        linear_color_stop(
+                            if pal.is_dark { hex(0x5597f0) } else { hex(0x38b6ff) },
+                            0.0,
+                        ),
+                        linear_color_stop(
+                            if pal.is_dark { hex(0x3b78d1) } else { hex(0x2563eb) },
+                            1.0,
+                        ),
                     ))
                 })
                 .active(|s| s.opacity(0.88))
@@ -2495,7 +2501,7 @@ impl Render for ComposerView {
                     cx.stop_propagation();
                     chat_actions::send_text_now(store_send.clone(), cx);
                 })
-                .child(icon(IconKind::Send, 17.0, hex(0xffffff)))
+                .child(icon(IconKind::Send, 17.0, pal.accent_ink))
                 .into_any_element()
         } else {
             div()
@@ -2504,13 +2510,13 @@ impl Render for ComposerView {
                 .rounded_full()
                 .bg(pal.accent_soft)
                 .border_1()
-                .border_color(hexa(0x0b7cff, 0.28))
+                .border_color(hexa(0x5897ee, 0.26))
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
                 .cursor_pointer()
-                .hover(move |s| s.bg(hexa(0x0b7cff, 0.26)))
+                .hover(move |s| s.bg(hexa(0x3d82e0, 0.26)))
                 .tooltip(move |window, cx| {
                     Tooltip::new(t(lang, "Gửi nhanh lượt thích", "Send quick like"))
                         .build(window, cx)

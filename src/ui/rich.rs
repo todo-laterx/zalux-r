@@ -1432,8 +1432,8 @@ fn render_greeting_ecard(
     let card_grad = if pal.is_dark {
         linear_gradient(
             160.0,
-            linear_color_stop(hex(0x14223b), 0.0),
-            linear_color_stop(hex(0x0d1525), 1.0),
+            linear_color_stop(hex(0x243045), 0.0),
+            linear_color_stop(hex(0x1d2433), 1.0),
         )
     } else {
         linear_gradient(
@@ -1445,8 +1445,8 @@ fn render_greeting_ecard(
     let scrim_grad = if pal.is_dark {
         linear_gradient(
             180.0,
-            linear_color_stop(hexa(0x0d1628, 0.30), 0.0),
-            linear_color_stop(hexa(0x0d1525, 0.94), 0.85),
+            linear_color_stop(hexa(0x1b2333, 0.30), 0.0),
+            linear_color_stop(hexa(0x1c2332, 0.92), 0.85),
         )
     } else {
         linear_gradient(
@@ -1457,16 +1457,16 @@ fn render_greeting_ecard(
     };
     let ring_grad = linear_gradient(
         135.0,
-        linear_color_stop(hexa(0x3f9bff, 0.92), 0.0),
-        linear_color_stop(hexa(0x0b7cff, 0.58), 1.0),
+        linear_color_stop(hexa(0x5897ee, 0.82), 0.0),
+        linear_color_stop(hexa(0x3d82e0, 0.52), 1.0),
     );
     let tray_bg = if pal.is_dark {
-        hexa(0x080d18, 0.54)
+        hexa(0x171c26, 0.54)
     } else {
         hexa(0x0b7cff, 0.05)
     };
     let tray_border = if pal.is_dark {
-        hexa(0xffffff, 0.09)
+        pal.border
     } else {
         hexa(0x0b7cff, 0.14)
     };

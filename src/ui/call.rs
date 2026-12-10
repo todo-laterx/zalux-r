@@ -431,24 +431,24 @@ impl Render for CallPillView {
             .rounded_r(px(0.0))
             .bg(linear_gradient(
                 135.0,
-                linear_color_stop(hexa(0x101c30, 0.96), 0.0),
-                linear_color_stop(hexa(0x0a111e, 0.98), 1.0),
+                linear_color_stop(hexa(0x222c3f, 0.96), 0.0),
+                linear_color_stop(hexa(0x1a2232, 0.98), 1.0),
             ))
             .border_1()
             .border_r_0()
-            .border_color(hexa(0x3f9bff, if expanded { 0.56 } else { 0.42 }))
+            .border_color(hexa(0x5897ee, if expanded { 0.44 } else { 0.30 }))
             .shadow(vec![
                 BoxShadow {
-                    color: hexa(0x000000, if expanded { 0.62 } else { 0.52 }),
+                    color: hexa(0x000000, if expanded { 0.42 } else { 0.32 }),
                     offset: point(px(-8.0), px(10.0)),
-                    blur_radius: px(if expanded { 34.0 } else { 26.0 }),
+                    blur_radius: px(if expanded { 30.0 } else { 22.0 }),
                     spread_radius: px(0.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: hexa(0x0b7cff, if expanded { 0.30 } else { 0.22 }),
+                    color: hexa(0x3d82e0, if expanded { 0.22 } else { 0.14 }),
                     offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(18.0),
+                    blur_radius: px(16.0),
                     spread_radius: px(0.0),
                     inset: false,
                 },
@@ -668,9 +668,9 @@ fn render_incoming_1v1_bar(
         .w_full()
         .px(px(14.0))
         .py(px(8.0))
-        .bg(hex(0x0f2544))
+        .bg(hex(0x1f2f45))
         .border_b_1()
-        .border_color(hexa(0x60a8ff, 0.35))
+        .border_color(hexa(0x73aaf0, 0.28))
         .flex()
         .items_center()
         .justify_between()
@@ -738,9 +738,9 @@ fn render_incoming_group_bar(
         .w_full()
         .px(px(14.0))
         .py(px(8.0))
-        .bg(hex(0x0f2544))
+        .bg(hex(0x1f2f45))
         .border_b_1()
-        .border_color(hexa(0x60a8ff, 0.35))
+        .border_color(hexa(0x73aaf0, 0.28))
         .flex()
         .items_center()
         .justify_between()
@@ -915,9 +915,9 @@ fn render_active_1v1_bar(
         .w_full()
         .px(px(14.0))
         .py(px(7.0))
-        .bg(hex(0x0d281f))
+        .bg(hex(0x1d312c))
         .border_b_1()
-        .border_color(hexa(0x22c55e, 0.35))
+        .border_color(hexa(0x45b87b, 0.28))
         .flex()
         .items_center()
         .justify_between()
@@ -1018,9 +1018,9 @@ fn render_active_group_bar(
         .w_full()
         .px(px(14.0))
         .py(px(7.0))
-        .bg(hex(0x0d281f))
+        .bg(hex(0x1d312c))
         .border_b_1()
-        .border_color(hexa(0x22c55e, 0.35))
+        .border_color(hexa(0x45b87b, 0.28))
         .flex()
         .items_center()
         .justify_between()

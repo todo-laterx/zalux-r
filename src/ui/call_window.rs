@@ -561,11 +561,11 @@ impl Render for IncomingCallWindowView {
             .pb(px(22.0))
             .bg(linear_gradient(
                 162.0,
-                linear_color_stop(hex(0x142648), 0.0),
-                linear_color_stop(hex(0x080f1d), 1.0),
+                linear_color_stop(hex(0x23324c), 0.0),
+                linear_color_stop(hex(0x192130), 1.0),
             ))
             .border_1()
-            .border_color(hexa(0x76b8ff, 0.36))
+            .border_color(hexa(0x82b7f7, 0.28))
             .rounded(px(20.0))
             .overflow_hidden()
             .flex()
@@ -595,9 +595,9 @@ impl Render for IncomingCallWindowView {
                 .px(px(10.0))
                 .py(px(10.0))
                 .rounded(px(14.0))
-                .bg(hex(0x0e192f))
+                .bg(hex(0x1e2636))
                 .border_1()
-                .border_color(hexa(0x76b8ff, 0.34))
+                .border_color(hexa(0x82b7f7, 0.26))
                 .flex()
                 .flex_col()
                 .gap(px(5.0))

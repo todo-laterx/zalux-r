@@ -1747,7 +1747,7 @@ impl Render for ContactManagerModalView {
             .occlude()
             .absolute()
             .inset_0()
-            .bg(hexa(0x020617, 0.56))
+            .bg(pal.overlay)
             .flex()
             .items_center()
             .justify_center()

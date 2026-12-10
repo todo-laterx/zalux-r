@@ -233,12 +233,12 @@ fn studio_switch(
     let track_bg = if checked {
         pal.accent
     } else if pal.is_dark {
-        hexa(0xffffff, 0.14)
+        hexa(0xc5d2e6, 0.16)
     } else {
         pal.surface3
     };
     let track_border = if checked {
-        hexa(0x7cb9ff, 0.40)
+        hexa(0x82b7f7, 0.32)
     } else {
         pal.border_strong
     };
@@ -263,7 +263,11 @@ fn studio_switch(
             div()
                 .size(px(18.0))
                 .rounded_full()
-                .bg(hex(0xffffff))
+                .bg(if pal.is_dark {
+                    hex(0xe8eef6)
+                } else {
+                    hex(0xffffff)
+                })
                 .shadow_sm(),
         );
 
@@ -293,12 +297,12 @@ fn seg_btn(
                 pal.surface
             },
             if pal.is_dark {
-                hex(0xffffff)
+                pal.text
             } else {
                 pal.accent_fg
             },
             if pal.is_dark {
-                hexa(0x3f9bff, 0.36)
+                hexa(0x5897ee, 0.32)
             } else {
                 pal.border_strong
             },
@@ -357,7 +361,7 @@ fn inline_seg_card(
     options: Vec<AnyElement>,
 ) -> AnyElement {
     let pill_bg = if pal.is_dark {
-        hexa(0x080c14, 0.55)
+        pal.bg
     } else {
         pal.surface2
     };
@@ -2818,7 +2822,7 @@ impl Render for SettingsModalView {
 
         // Sleek 5-segment horizontal pill tab bar (`.za-tabs`)
         let tabs_track_bg = if pal.is_dark {
-            hexa(0x080c14, 0.72)
+            pal.bg
         } else {
             pal.surface2
         };
@@ -2849,15 +2853,11 @@ impl Render for SettingsModalView {
                         pal.surface
                     },
                     if pal.is_dark {
-                        hexa(0x7cb9ff, 0.24)
+                        hexa(0x82b7f7, 0.22)
                     } else {
                         pal.border_strong
                     },
-                    if pal.is_dark {
-                        hex(0xffffff)
-                    } else {
-                        pal.text
-                    },
+                    pal.text,
                 )
             } else {
                 (

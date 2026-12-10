@@ -1152,7 +1152,7 @@ impl ActiveCallWindowView {
             .w_full()
             .h(px(48.0))
             .px(px(14.0))
-            .bg(hexa(0x080d18, 0.94))
+            .bg(hexa(0x1a202c, 0.94))
             .border_b_1()
             .border_color(hexa(0xffffff, 0.09))
             .flex()
@@ -1227,7 +1227,7 @@ impl ActiveCallWindowView {
             .w_full()
             .min_h_0()
             .overflow_hidden()
-            .bg(hex(0x080e1a))
+            .bg(hex(0x181d27))
             .flex()
             .items_center()
             .justify_center();
@@ -1444,7 +1444,7 @@ impl ActiveCallWindowView {
             .w_full()
             .min_h_0()
             .overflow_hidden()
-            .bg(hex(0x080e1a));
+            .bg(hex(0x181d27));
 
         if visible.is_empty() {
             return stage
@@ -1605,7 +1605,7 @@ impl ActiveCallWindowView {
                 .h(px(rect.h as f32))
                 .rounded(px(12.0))
                 .overflow_hidden()
-                .bg(hex(0x10192b))
+                .bg(hex(0x202736))
                 .border_2()
                 .border_color(border_color)
                 .when(is_speaking, |el| {
@@ -1967,7 +1967,7 @@ impl ActiveCallWindowView {
             .w(px(278.0))
             .h_full()
             .flex_shrink_0()
-            .bg(hex(0x0c1322))
+            .bg(hex(0x1d2330))
             .border_l_1()
             .border_color(hexa(0xffffff, 0.10))
             .flex()
@@ -2233,7 +2233,7 @@ impl ActiveCallWindowView {
             .w(px(292.0))
             .p(px(12.0))
             .rounded(px(14.0))
-            .bg(hexa(0x0d1526, 0.98))
+            .bg(hexa(0x212838, 0.98))
             .border_1()
             .border_color(hexa(0xffffff, 0.16))
             .shadow_lg()
@@ -2505,7 +2505,7 @@ impl ActiveCallWindowView {
             .w_full()
             .h(px(82.0))
             .px(px(16.0))
-            .bg(hexa(0x080d18, 0.96))
+            .bg(hexa(0x1a202c, 0.96))
             .border_t_1()
             .border_color(hexa(0xffffff, 0.09))
             .flex()
@@ -2562,7 +2562,7 @@ impl Render for ActiveCallWindowView {
             ActiveCallSnapshot::None => div()
                 .flex_1()
                 .w_full()
-                .bg(hex(0x080e1a))
+                .bg(hex(0x181d27))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2575,7 +2575,7 @@ impl Render for ActiveCallWindowView {
             .relative()
             .size_full()
             .font_family(crate::ui::theme::UI_FONT_FAMILY)
-            .bg(hex(0x080e1a))
+            .bg(hex(0x181d27))
             .flex()
             .flex_col()
             .child(self.render_top_bar(lang, window, cx))

@@ -3,8 +3,21 @@
 //! Hỗ trợ đầy đủ 2 bảng màu **Obsidian Dark** và **Light**, chuyển đổi tức thì
 //! cùng với đồng bộ `gpui_component::ThemeMode`.
 
-use gpui::{App, Hsla, Window};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui::{App, Hsla, Window, WindowAppearance};
 use gpui_component::{Theme, ThemeMode};
+
+static SYSTEM_LIGHT_APPEARANCE: AtomicBool = AtomicBool::new(false);
+
+/// Update the cached OS appearance so `"system"` theme resolves dynamically to light or dark.
+pub fn sync_window_appearance(appearance: WindowAppearance) -> bool {
+    let is_light = matches!(
+        appearance,
+        WindowAppearance::Light | WindowAppearance::VibrantLight
+    );
+    SYSTEM_LIGHT_APPEARANCE.swap(is_light, Ordering::Relaxed) != is_light
+}
 
 /// Chuyển mã màu RGB 24-bit (vd `0x070a10`) thành `gpui::Hsla` (alpha = 1.0).
 #[inline]
@@ -65,10 +78,12 @@ pub struct Palette {
 #[allow(dead_code)]
 pub type ThemePalette = Palette;
 
-/// Kiểm tra chuỗi cấu hình theme có đang là chế độ sáng (`"light"`) hay không.
+/// Returns whether the configured theme (`"light"`, `"dark"`, or `"system"`) resolves to light mode.
 #[inline]
 pub fn is_light_theme(theme: &str) -> bool {
-    theme.trim().eq_ignore_ascii_case("light")
+    let t = theme.trim();
+    t.eq_ignore_ascii_case("light")
+        || (t.eq_ignore_ascii_case("system") && SYSTEM_LIGHT_APPEARANCE.load(Ordering::Relaxed))
 }
 
 /// Bảng màu Obsidian Dark (mặc định).
@@ -179,6 +194,9 @@ pub fn msg_font_px(size: &str) -> f32 {
 /// An toàn để gọi nhiều lần: chỉ gọi `Theme::change` khi `mode` thực sự thay đổi
 /// nhằm tránh làm mới cửa sổ thừa mỗi frame.
 pub fn sync_gpui_component_theme(theme: &str, window: Option<&mut Window>, cx: &mut App) {
+    if let Some(win) = window.as_deref() {
+        sync_window_appearance(win.appearance());
+    }
     let target = if is_light_theme(theme) {
         ThemeMode::Light
     } else {
@@ -229,5 +247,16 @@ mod tests {
         assert!((opaque.a - 1.0).abs() < 1e-4);
         let soft = hexa(0x0b7cff, 0.16);
         assert!((soft.a - 0.16).abs() < 1e-4);
+    }
+
+    #[test]
+    fn system_theme_follows_window_appearance() {
+        sync_window_appearance(WindowAppearance::Light);
+        assert!(is_light_theme("system"));
+        assert!(!palette("system").is_dark);
+
+        sync_window_appearance(WindowAppearance::Dark);
+        assert!(!is_light_theme("system"));
+        assert!(palette("system").is_dark);
     }
 }

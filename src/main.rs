@@ -358,6 +358,11 @@ fn main() {
         // Nạp bộ font màu `sbix` "Zalo Emoji" tổng hợp trực tiếp từ sprite Zalo để mọi ô nhập
         // (`composer` gõ `:D`, `:)`, `:))`…) và text thuần hiển thị 100% đúng bộ emoji Zalo.
         if let Some(font_bytes) = system::zalo_emoji_font::ensure_zalo_emoji_font_bytes() {
+            // CoreText cascade lists only search registered fonts, not font-kit's in-memory MemSource.
+            #[cfg(target_os = "macos")]
+            if !system::zalo_emoji_font::register_macos_process_font() {
+                tracing::warn!("[emoji-font] failed to register Zalo Emoji with macOS CoreText");
+            }
             if let Err(err) = cx
                 .text_system()
                 .add_fonts(vec![std::borrow::Cow::Owned(font_bytes)])

@@ -202,6 +202,16 @@ impl RootShell {
             }
         }));
 
+        subs.push(cx.observe_window_appearance(window, |this, window, cx| {
+            if theme::sync_window_appearance(window.appearance()) {
+                let theme_name = this.store.read(cx).shell_settings.theme.clone();
+                if theme_name.eq_ignore_ascii_case("system") {
+                    theme::sync_gpui_component_theme(&theme_name, Some(window), cx);
+                    cx.notify();
+                }
+            }
+        }));
+
         let initial_theme = store.read(cx).shell_settings.theme.clone();
         theme::sync_gpui_component_theme(&initial_theme, Some(window), cx);
 
@@ -477,7 +487,8 @@ impl Render for RootShell {
             )
         };
 
-        if theme_name != self.last_theme {
+        let appearance_changed = theme::sync_window_appearance(window.appearance());
+        if theme_name != self.last_theme || (appearance_changed && theme_name.eq_ignore_ascii_case("system")) {
             self.last_theme = theme_name.clone();
             theme::sync_gpui_component_theme(&theme_name, Some(window), cx);
         }

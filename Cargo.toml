@@ -47,7 +47,7 @@ zbus = { version = "6", default-features = false, features = ["proxy", "default-
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "runtime_shaders"] }
 rfd = "0.17"
 notify-rust = "4.19.0"
 

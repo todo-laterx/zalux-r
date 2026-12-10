@@ -17,7 +17,10 @@ use image::imageops::FilterType;
 
 use crate::api;
 
-const FONT_CACHE_FILE: &str = "zalo-emoji-v3.ttf";
+const FONT_CACHE_FILE: &str = "zalo-emoji-v4.ttf";
+const LEGACY_FONT_CACHE_FILES: &[&str] = &["zalo-emoji-v2.ttf", "zalo-emoji-v3.ttf"];
+const EMOJI_ADVANCE: u16 = 1120;
+const EMOJI_LSB: i16 = 48;
 const FAMILY_NAME: &str = "Zalo Emoji";
 const SUBFAMILY_NAME: &str = "Regular";
 const POSTSCRIPT_NAME: &str = "ZaloEmoji";
@@ -43,8 +46,79 @@ pub fn ensure_zalo_emoji_font_bytes() -> Option<Vec<u8>> {
     let bytes = build_sbix_ttf(&sprite_path, cols, rows, &mappings)?;
     if let Some(ref p) = cache_path {
         write_atomic(p, &bytes);
+        if let Some(dir) = p.parent() {
+            for old in LEGACY_FONT_CACHE_FILES {
+                let _ = std::fs::remove_file(dir.join(old));
+            }
+        }
     }
     Some(bytes)
+}
+
+/// Register the cached `Zalo Emoji` font with macOS CoreText at process scope so
+/// `kCTFontCascadeListAttribute` resolves it for fallback runs alongside `.AppleSystemUIFont`.
+#[cfg(target_os = "macos")]
+pub fn register_macos_process_font() -> bool {
+    let Some(path) = cache_font_path() else {
+        return false;
+    };
+    if !path.is_file() {
+        return false;
+    }
+    register_macos_font_file(&path)
+}
+
+#[cfg(target_os = "macos")]
+fn register_macos_font_file(path: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::sync::OnceLock;
+
+    static REGISTERED: OnceLock<bool> = OnceLock::new();
+    *REGISTERED.get_or_init(|| {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFURLCreateFromFileSystemRepresentation(
+                allocator: *const c_void,
+                buffer: *const u8,
+                buf_len: isize,
+                is_directory: u8,
+            ) -> *const c_void;
+            fn CFRelease(cf: *const c_void);
+        }
+        #[link(name = "CoreText", kind = "framework")]
+        extern "C" {
+            fn CTFontManagerRegisterFontsForURL(
+                font_url: *const c_void,
+                scope: u32,
+                error: *mut *const c_void,
+            ) -> u8;
+        }
+        const K_CT_FONT_MANAGER_SCOPE_PROCESS: u32 = 1;
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() {
+            return false;
+        }
+        unsafe {
+            let url = CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+                0,
+            );
+            if url.is_null() {
+                return false;
+            }
+            let mut err: *const c_void = std::ptr::null();
+            let ok =
+                CTFontManagerRegisterFontsForURL(url, K_CT_FONT_MANAGER_SCOPE_PROCESS, &mut err);
+            if !err.is_null() {
+                CFRelease(err);
+            }
+            CFRelease(url);
+            ok != 0
+        }
+    })
 }
 
 fn cache_font_path() -> Option<PathBuf> {
@@ -136,8 +210,7 @@ pub fn build_sbix_ttf(
     let name = build_name();
     let post = build_post();
     let cmap = build_cmap(&cp_to_gid);
-    let loca = vec![0u8; (num_glyphs as usize + 1) * 4];
-    let glyf = vec![0u8; 4];
+    let (glyf, loca) = build_glyf_and_loca(num_glyphs);
     let sbix = build_sbix(num_glyphs, &glyph_pngs);
 
     // Các bảng SFNT bắt buộc xếp theo thứ tự tag tăng dần (ASCII).
@@ -183,7 +256,7 @@ fn build_head() -> Vec<u8> {
     b.extend_from_slice(&0i64.to_be_bytes()); // modified
     push_i16(&mut b, 0); // xMin
     push_i16(&mut b, DESCENDER); // yMin
-    push_i16(&mut b, UNITS_PER_EM as i16); // xMax
+    push_i16(&mut b, EMOJI_LSB + UNITS_PER_EM as i16); // xMax
     push_i16(&mut b, ASCENDER); // yMax
     push_u16(&mut b, 0); // macStyle
     push_u16(&mut b, 8); // lowestRecPPEM
@@ -199,10 +272,10 @@ fn build_hhea(num_glyphs: u16) -> Vec<u8> {
     push_i16(&mut b, ASCENDER);
     push_i16(&mut b, DESCENDER);
     push_i16(&mut b, 0); // lineGap
-    push_u16(&mut b, UNITS_PER_EM); // advanceWidthMax
+    push_u16(&mut b, EMOJI_ADVANCE); // advanceWidthMax
     push_i16(&mut b, 0); // minLeftSideBearing
-    push_i16(&mut b, 0); // minRightSideBearing
-    push_i16(&mut b, UNITS_PER_EM as i16); // xMaxExtent
+    push_i16(&mut b, EMOJI_ADVANCE as i16 - (EMOJI_LSB + UNITS_PER_EM as i16)); // minRightSideBearing
+    push_i16(&mut b, EMOJI_LSB + UNITS_PER_EM as i16); // xMaxExtent
     push_i16(&mut b, 1); // caretSlopeRise
     push_i16(&mut b, 0); // caretSlopeRun
     push_i16(&mut b, 0); // caretOffset
@@ -218,10 +291,63 @@ fn build_maxp(num_glyphs: u16) -> Vec<u8> {
     let mut b = Vec::with_capacity(32);
     push_u32(&mut b, 0x0001_0000); // TrueType maxp v1.0
     push_u16(&mut b, num_glyphs);
-    for _ in 0..13 {
+    push_u16(&mut b, 2); // maxPoints (2-point bounding box contours for sbix glyphs)
+    push_u16(&mut b, 2); // maxContours
+    push_u16(&mut b, 0); // maxCompositePoints
+    push_u16(&mut b, 0); // maxCompositeContours
+    push_u16(&mut b, 2); // maxZones
+    for _ in 0..8 {
         push_u16(&mut b, 0);
     }
     b
+}
+
+/// Build `glyf` + 32-bit `loca` where each emoji glyph carries two zero-area 1-point contours
+/// spanning `[EMOJI_LSB, DESCENDER]..[EMOJI_LSB + UNITS_PER_EM, ASCENDER]` so CoreText
+/// `CTFontGetBoundingRectsForGlyphs` reports real glyph bounds without drawing outline ink.
+fn build_glyf_and_loca(num_glyphs: u16) -> (Vec<u8>, Vec<u8>) {
+    let x_min = EMOJI_LSB;
+    let y_min = DESCENDER;
+    let x_max = EMOJI_LSB + UNITS_PER_EM as i16;
+    let y_max = ASCENDER;
+    let dx = x_max - x_min;
+    let dy = y_max - y_min;
+
+    let mut record = Vec::with_capacity(28);
+    push_i16(&mut record, 2); // numberOfContours
+    push_i16(&mut record, x_min);
+    push_i16(&mut record, y_min);
+    push_i16(&mut record, x_max);
+    push_i16(&mut record, y_max);
+    push_u16(&mut record, 0); // endPtsOfContours[0]
+    push_u16(&mut record, 1); // endPtsOfContours[1]
+    push_u16(&mut record, 0); // instructionLength
+    record.push(0x01); // flags[0]: ON_CURVE, 16-bit deltas
+    record.push(0x01); // flags[1]: ON_CURVE, 16-bit deltas
+    push_i16(&mut record, x_min);
+    push_i16(&mut record, dx);
+    push_i16(&mut record, y_min);
+    push_i16(&mut record, dy);
+    while record.len() % 4 != 0 {
+        record.push(0);
+    }
+
+    let emoji_count = num_glyphs.saturating_sub(2) as usize;
+    let mut glyf = Vec::with_capacity(emoji_count * record.len() + 4);
+    let mut loca = Vec::with_capacity((num_glyphs as usize + 1) * 4);
+
+    // Glyph 0 (`.notdef`) and Glyph 1 (`'m'` gate) remain empty outlines.
+    push_u32(&mut loca, 0);
+    for gid in 0..num_glyphs {
+        if gid >= 2 {
+            glyf.extend_from_slice(&record);
+        }
+        push_u32(&mut loca, glyf.len() as u32);
+    }
+    if glyf.is_empty() {
+        glyf.resize(4, 0);
+    }
+    (glyf, loca)
 }
 
 fn build_os2() -> Vec<u8> {
@@ -270,8 +396,8 @@ fn build_hmtx(num_glyphs: u16) -> Vec<u8> {
     let mut b = Vec::with_capacity(num_glyphs as usize * 4);
     for gid in 0..num_glyphs {
         // Glyph 0 (`.notdef`) & Glyph 1 (`'m'` gate): 512; mọi emoji (`gid >= 2`): 1120 (~1.10em).
-        let adv = if gid <= 1 { 512 } else { 1120 };
-        let lsb = if gid <= 1 { 0 } else { 48 };
+        let adv = if gid <= 1 { 512 } else { EMOJI_ADVANCE };
+        let lsb = if gid <= 1 { 0 } else { EMOJI_LSB };
         push_u16(&mut b, adv);
         push_i16(&mut b, lsb);
     }
@@ -543,5 +669,28 @@ mod tests {
         assert!(bytes.windows(4).any(|w| w == b"png "));
         assert!(bytes.windows(4).any(|w| w == b"cmap"));
         assert_eq!(table_checksum(&bytes), 0xB1B0_AFBA);
+    }
+
+    #[test]
+    fn glyf_and_loca_provide_non_empty_bounds_for_emoji_glyphs() {
+        let (glyf, loca) = build_glyf_and_loca(5);
+        assert_eq!(loca.len(), 6 * 4);
+        let off = |i: usize| u32::from_be_bytes(loca[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!(off(0), 0);
+        assert_eq!(off(1), 0);
+        assert_eq!(off(2), 0);
+        assert_eq!(off(3), 28);
+        assert_eq!(off(4), 56);
+        assert_eq!(off(5), 84);
+        assert_eq!(glyf.len(), 84);
+        // Each emoji glyph starts with 2 contours and non-zero xMax/yMax bbox.
+        assert_eq!(i16::from_be_bytes([glyf[0], glyf[1]]), 2);
+        assert_eq!(i16::from_be_bytes([glyf[2], glyf[3]]), EMOJI_LSB);
+        assert_eq!(i16::from_be_bytes([glyf[4], glyf[5]]), DESCENDER);
+        assert_eq!(
+            i16::from_be_bytes([glyf[6], glyf[7]]),
+            EMOJI_LSB + UNITS_PER_EM as i16
+        );
+        assert_eq!(i16::from_be_bytes([glyf[8], glyf[9]]), ASCENDER);
     }
 }

@@ -349,6 +349,9 @@ fn main() {
     // Khởi tạo Tokio runtime nền & giữ EnterGuard sống xuyên suốt event loop GPUI
     // để bất kỳ mã async/Tokio nào chạm luồng chính cũng không bao giờ panic.
     let _tokio_guard = app::tokio_rt().enter();
+    // Tránh thư viện notification hỏi macOS tìm ứng dụng không tồn tại "use_default".
+    #[cfg(target_os = "macos")]
+    let _ = notify_rust::set_application("io.zalux.ZaluxR");
     system::SystemManager::install(api::events_tx());
 
     let boot_win = system::startup_window_plan();

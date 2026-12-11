@@ -7,6 +7,7 @@ pub mod dock_badge;
 pub mod notification;
 pub mod single_instance;
 pub mod sound;
+pub mod voice;
 pub mod tray;
 pub mod updater;
 pub mod window_state;

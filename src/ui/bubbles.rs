@@ -5,7 +5,6 @@
 use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -294,14 +293,30 @@ fn as_i64(v: &Value, keys: &[&str]) -> i64 {
     0
 }
 
-/// Thời lượng voice (giây) đọc từ `duration|length|msgTime` trong content.
+/// Thời lượng voice: params.duration là milliseconds; trường ngoài cùng giữ tương thích giây.
 pub fn voice_duration(m: &api::Message) -> i64 {
+    voice_duration_ms(m).saturating_add(999) / 1000
+}
+
+fn voice_duration_ms(m: &api::Message) -> i64 {
     let t = m.raw.trim_start();
     if !t.starts_with('{') {
         return 0;
     }
     match serde_json::from_str::<Value>(&m.raw) {
-        Ok(v) => as_i64(&v, &["duration", "length", "msgTime", "voiceDuration"]),
+        Ok(v) => {
+            let params = match v.get("params") {
+                Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
+                Some(p @ Value::Object(_)) => p.clone(),
+                _ => Value::Null,
+            };
+            let millis = as_i64(&params, &["duration"]);
+            if millis > 0 {
+                millis
+            } else {
+                as_i64(&v, &["duration", "length", "msgTime", "voiceDuration"]).saturating_mul(1000)
+            }
+        }
         Err(_) => 0,
     }
 }
@@ -3710,6 +3725,57 @@ fn render_file_bubble(
 // Voice Bubble (waveform + duration + phát âm thanh native)
 // ---------------------------------------------------------------------------
 
+const VOICE_WAVE_BARS: usize = 18;
+
+fn voice_bar_fill(elapsed: Duration, total: Duration, index: usize) -> f32 {
+    if total.is_zero() {
+        return 0.0;
+    }
+    let progress = (elapsed.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0);
+    (progress * VOICE_WAVE_BARS as f32 - index as f32).clamp(0.0, 1.0)
+}
+
+fn voice_waveform_heights(msg: &api::Message) -> [f32; VOICE_WAVE_BARS] {
+    let samples = serde_json::from_str::<Value>(&msg.raw)
+        .ok()
+        .and_then(|content| {
+            let params = match content.get("params")? {
+                Value::String(s) => serde_json::from_str::<Value>(s).ok()?,
+                v @ Value::Object(_) => v.clone(),
+                _ => return None,
+            };
+            let samples: Vec<f32> = params
+                .get("waveformSamples")?
+                .as_array()?
+                .iter()
+                .take(512)
+                .map(|v| {
+                    v.as_f64()
+                        .filter(|n| n.is_finite() && *n <= f32::MAX as f64)
+                        .unwrap_or(0.0)
+                        .max(0.0) as f32
+                })
+                .collect();
+            (!samples.is_empty()).then_some(samples)
+        });
+    if let Some(samples) = samples {
+        let peak = samples.iter().copied().fold(0.0, f32::max);
+        if peak == 0.0 {
+            return [6.0; VOICE_WAVE_BARS];
+        }
+        return std::array::from_fn(|i| {
+            let start = i * samples.len() / VOICE_WAVE_BARS;
+            let end = ((i + 1) * samples.len())
+                .div_ceil(VOICE_WAVE_BARS)
+                .min(samples.len());
+            let level = samples[start..end].iter().copied().fold(0.0, f32::max);
+            6.0 + 16.0 * (level / peak)
+        });
+    }
+    let seed = hash_u64(&format!("{}-{}", msg.id, msg.ts));
+    std::array::from_fn(|i| 6.0 + ((seed.wrapping_mul(31).wrapping_add(i as u64 * 17)) % 16) as f32)
+}
+
 fn render_voice_bubble(
     store: &Entity<AppStore>,
     idx: usize,
@@ -3725,35 +3791,55 @@ fn render_voice_bubble(
         att.url.trim().to_string()
     };
     let dur = voice_duration(msg);
-    let dur_label = if dur > 0 {
+    let is_playing =
+        !url.is_empty() && store.read(cx).playing_voice_url.as_deref() == Some(url.as_str());
+    let elapsed = if is_playing {
+        store
+            .read(cx)
+            .playing_voice_started_at
+            .map(|started| started.elapsed())
+            .unwrap_or_default()
+    } else {
+        Duration::ZERO
+    };
+    let total = Duration::from_millis(voice_duration_ms(msg).max(0) as u64);
+    let dur_label = if dur > 0 && is_playing {
+        format!(
+            "{} / {}",
+            mmss((elapsed.as_secs() as i64).min(dur)),
+            mmss(dur)
+        )
+    } else if dur > 0 {
         mmss(dur)
+    } else if is_playing {
+        mmss(elapsed.as_secs() as i64)
     } else {
         t(lang, "Thoại", "Voice").to_string()
     };
-    let is_playing = !url.is_empty()
-        && store.read(cx).playing_voice_url.as_deref() == Some(url.as_str());
 
     let st = store.clone();
     let play_url = url.clone();
     let msg_id = msg.id.clone();
-    let dur_secs: u64 = if dur > 0 { dur as u64 } else { 10 }.clamp(2, 600);
-
-    // Waveform định tính từ hash URL/ts
-    let seed = hash_u64(&format!("{}-{}", msg.id, msg.ts));
     let mut wave = div().flex().items_center().gap(px(2.5)).h(px(24.0));
-    for i in 0..18u64 {
-        let v = ((seed.wrapping_mul(31).wrapping_add(i * 17)) % 16) as f32;
-        let h = 6.0 + v;
+    for (i, height) in voice_waveform_heights(msg).into_iter().enumerate() {
+        let fill = voice_bar_fill(elapsed, total, i);
         wave = wave.child(
             div()
+                .relative()
+                .overflow_hidden()
                 .w(px(3.0))
-                .h(px(h))
+                .h(px(height))
                 .rounded_full()
-                .bg(if is_playing && i < 10 {
-                    pal.accent2
-                } else {
-                    pal.faint
-                }),
+                .bg(pal.faint)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h_full()
+                        .w(px(3.0 * fill))
+                        .bg(pal.accent2),
+                ),
         );
     }
 
@@ -3766,7 +3852,9 @@ fn render_voice_bubble(
         .py(px(2.0))
         .child(
             div()
-                .id(ElementId::Name(SharedString::from(format!("voice-btn-{idx}"))))
+                .id(ElementId::Name(SharedString::from(format!(
+                    "voice-btn-{idx}"
+                ))))
                 .size(px(34.0))
                 .rounded_full()
                 .bg(pal.accent)
@@ -3782,7 +3870,11 @@ fn render_voice_bubble(
                     if play_url.is_empty() {
                         st.update(cx, |s, cx| {
                             s.show_toast(
-                                t(lang, "Không tìm thấy tệp âm thanh", "Voice audio URL unavailable"),
+                                t(
+                                    lang,
+                                    "Không tìm thấy tệp âm thanh",
+                                    "Voice audio URL unavailable",
+                                ),
                                 true,
                                 cx,
                             );
@@ -3795,54 +3887,123 @@ fn render_voice_bubble(
                         system::sound::stop_preview();
                         st.update(cx, |s, cx| {
                             s.playing_voice_url = None;
+                            s.playing_voice_started_at = None;
                             cx.notify();
                         });
                     } else {
                         system::sound::stop_preview();
                         let u_target = play_url.clone();
-                        st.update(cx, |s, cx| {
+                        let request = st.update(cx, |s, cx| {
+                            s.playing_voice_request = s.playing_voice_request.wrapping_add(1);
                             s.playing_voice_url = Some(u_target.clone());
+                            s.playing_voice_started_at = None;
                             cx.notify();
+                            s.playing_voice_request
                         });
                         let st_bg = st.clone();
+                        let session_gen = st.read(cx).session_gen;
                         let u_dl = play_url.clone();
                         let u_timer = play_url.clone();
-                        let hint = format!("voice-{}.aac", if msg_id.is_empty() { "clip" } else { &msg_id });
+                        // Để kho media lấy đuôi từ URL, tránh lưu M4A thành AAC khiến player native từ chối.
+                        let hint =
+                            format!("voice-{}", if msg_id.is_empty() { "clip" } else { &msg_id });
                         cx.spawn(async move |cx: &mut AsyncApp| {
                             let res = spawn_bg(async move {
-                                api::save_media(&u_dl, &hint).await
+                                let source = system::voice::VoiceSource::parse(&u_dl)?;
+                                let path = api::save_media(&source.download_url, &hint).await?;
+                                source.prepare(std::path::Path::new(&path))
                             })
                             .await;
                             match res {
-                                Ok(Ok(path)) => {
+                                Ok(Ok(clip)) => {
                                     let still_active = st_bg.read_with(cx, |s, _| {
-                                        s.playing_voice_url.as_deref() == Some(u_timer.as_str())
+                                        s.session_gen == session_gen
+                                            && s.playing_voice_request == request
+                                            && s.playing_voice_url.as_deref()
+                                                == Some(u_timer.as_str())
                                     });
                                     if !still_active {
                                         return;
                                     }
-                                    let p = PathBuf::from(path);
-                                    system::sound::play_preview(&p);
-                                    cx.background_executor()
-                                        .timer(std::time::Duration::from_secs(dur_secs + 1))
-                                        .await;
-                                    st_bg.update(cx, |s, cx| {
-                                        if s.playing_voice_url.as_deref() == Some(u_timer.as_str())
-                                        {
+                                    if !system::sound::play_preview(clip.path()) {
+                                        st_bg.update(cx, |s, cx| {
                                             s.playing_voice_url = None;
-                                            cx.notify();
-                                        }
+                                            s.playing_voice_started_at = None;
+                                            s.show_toast(
+                                                t(
+                                                    lang,
+                                                    "Không mở được trình phát âm thanh",
+                                                    "Unable to start audio player",
+                                                ),
+                                                true,
+                                                cx,
+                                            );
+                                        });
+                                        return;
+                                    }
+                                    let playback_gen = system::sound::preview_generation();
+                                    let started = std::time::Instant::now();
+                                    st_bg.update(cx, |s, cx| {
+                                        s.playing_voice_started_at = Some(started);
+                                        cx.notify();
                                     });
+                                    loop {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(50))
+                                            .await;
+                                        let still_active = st_bg.read_with(cx, |s, _| {
+                                            s.session_gen == session_gen
+                                                && s.playing_voice_request == request
+                                                && s.playing_voice_url.as_deref()
+                                                    == Some(u_timer.as_str())
+                                        });
+                                        if !still_active {
+                                            if system::sound::preview_generation() == playback_gen {
+                                                system::sound::stop_preview();
+                                            }
+                                            break;
+                                        }
+                                        let running = system::sound::preview_generation()
+                                            == playback_gen
+                                            && system::sound::preview_is_playing();
+                                        st_bg.update(cx, |s, cx| {
+                                            if !running {
+                                                s.playing_voice_url = None;
+                                                s.playing_voice_started_at = None;
+                                            }
+                                            cx.notify();
+                                        });
+                                        if !running {
+                                            break;
+                                        }
+                                    }
+                                    drop(clip);
                                 }
                                 Ok(Err(e)) => {
                                     st_bg.update(cx, |s, cx| {
+                                        if s.session_gen != session_gen
+                                            || s.playing_voice_request != request
+                                            || s.playing_voice_url.as_deref()
+                                                != Some(u_timer.as_str())
+                                        {
+                                            return;
+                                        }
                                         s.playing_voice_url = None;
+                                        s.playing_voice_started_at = None;
                                         s.show_toast(e, true, cx);
                                     });
                                 }
                                 Err(e) => {
                                     st_bg.update(cx, |s, cx| {
+                                        if s.session_gen != session_gen
+                                            || s.playing_voice_request != request
+                                            || s.playing_voice_url.as_deref()
+                                                != Some(u_timer.as_str())
+                                        {
+                                            return;
+                                        }
                                         s.playing_voice_url = None;
+                                        s.playing_voice_started_at = None;
                                         s.show_toast(e.to_string(), true, cx);
                                     });
                                 }
@@ -3866,6 +4027,7 @@ fn render_voice_bubble(
             div()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
+                .min_w(px(72.0))
                 .text_color(pal.text2)
                 .child(dur_label),
         )
@@ -6352,6 +6514,61 @@ fn render_mention_rich_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_timeline_advances_and_clamps_each_bar() {
+        let total = Duration::from_secs(6);
+        assert_eq!(voice_bar_fill(Duration::ZERO, total, 0), 0.0);
+        assert_eq!(voice_bar_fill(Duration::from_secs(3), total, 8), 1.0);
+        assert_eq!(voice_bar_fill(Duration::from_secs(3), total, 9), 0.0);
+        assert!((voice_bar_fill(Duration::from_millis(1500), total, 4) - 0.5).abs() < 0.001);
+        assert_eq!(voice_bar_fill(Duration::from_secs(8), total, 17), 1.0);
+        assert_eq!(voice_bar_fill(Duration::from_secs(1), Duration::ZERO, 0), 0.0);
+    }
+
+    #[test]
+    fn voice_waveform_uses_samples_from_object_or_string_params() {
+        let mut samples = vec![0; VOICE_WAVE_BARS];
+        samples[VOICE_WAVE_BARS - 1] = 100;
+        let params = serde_json::json!({"waveformSamples": samples});
+        for params in [params.clone(), Value::String(params.to_string())] {
+            let msg = api::Message {
+                raw: serde_json::json!({"params": params}).to_string(),
+                ..Default::default()
+            };
+            let heights = voice_waveform_heights(&msg);
+            assert_eq!(heights[0], 6.0);
+            assert_eq!(heights[VOICE_WAVE_BARS - 1], 22.0);
+        }
+    }
+
+    #[test]
+    fn voice_waveform_handles_empty_or_silent_samples() {
+        for samples in [vec![], vec![0; 30]] {
+            let msg = api::Message {
+                raw: serde_json::json!({"params": {"waveformSamples": samples}}).to_string(),
+                ..Default::default()
+            };
+            let heights = voice_waveform_heights(&msg);
+            assert!(heights.iter().all(|h| (6.0..=22.0).contains(h)));
+            assert_eq!(heights, voice_waveform_heights(&msg));
+        }
+    }
+
+    #[test]
+    fn voice_duration_reads_nested_milliseconds() {
+        for params in [
+            serde_json::json!({"duration": 4096}),
+            serde_json::json!(r#"{"duration":4096}"#),
+        ] {
+            let m = api::Message {
+                raw: serde_json::json!({"params": params}).to_string(),
+                ..Default::default()
+            };
+            assert_eq!(voice_duration(&m), 5);
+            assert_eq!(voice_duration_ms(&m), 4096);
+        }
+    }
 
     #[test]
     fn parse_bankcard_html_extracts_bin_account_bank_and_holder() {

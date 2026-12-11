@@ -378,8 +378,9 @@ fn player_args(player: &str, file: &Path) -> Vec<String> {
 
 static PREVIEW_CHILD: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Child>>> =
     std::sync::OnceLock::new();
-#[cfg(target_os = "windows")]
 static PREVIEW_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static PREVIEW_ACTIVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "windows")]
 static MCI_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static RING_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -466,12 +467,23 @@ mod win_audio {
             });
     }
 
-    pub fn play_preview_async(file: std::path::PathBuf, gen: u64, gen_cell: &'static AtomicU64) {
-        let _ = std::thread::Builder::new()
+    pub fn play_preview_async(
+        file: std::path::PathBuf,
+        gen: u64,
+        gen_cell: &'static AtomicU64,
+    ) -> bool {
+        std::thread::Builder::new()
             .name("zalux-win-preview".into())
             .spawn(move || {
                 let _ = play_blocking_until(&file, || gen_cell.load(Ordering::SeqCst) == gen);
-            });
+                let _ = super::PREVIEW_ACTIVE_GEN.compare_exchange(
+                    gen,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            })
+            .is_ok()
     }
 
     pub fn run_ringtone_loop(file: std::path::PathBuf, active: &'static AtomicBool) {
@@ -511,11 +523,15 @@ fn spawn_player(file: &Path) -> Option<std::process::Child> {
 
 /// Dừng bản nghe thử đang phát (nếu có).
 pub fn stop_preview() {
+    PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     #[cfg(target_os = "windows")]
     {
-        PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        PREVIEW_ACTIVE_GEN.store(0, std::sync::atomic::Ordering::SeqCst);
     }
-    if let Ok(mut g) = PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+    if let Ok(mut g) = PREVIEW_CHILD
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
         if let Some(mut c) = g.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -523,20 +539,62 @@ pub fn stop_preview() {
     }
 }
 
+pub fn preview_generation() -> u64 {
+    PREVIEW_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Trạng thái tiến trình phát hiện tại (không chờ tiến trình kết thúc).
+pub fn preview_is_playing() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        PREVIEW_ACTIVE_GEN.load(std::sync::atomic::Ordering::SeqCst) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let Ok(mut child) = PREVIEW_CHILD
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+        else {
+            return false;
+        };
+        if child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        {
+            return true;
+        }
+        child.take();
+        false
+    }
+}
+
 /// Nghe thử âm thanh trong Zalux Studio (tự ngắt bản đang phát trước đó).
-pub fn play_preview(file: &Path) {
+pub fn play_preview(file: &Path) -> bool {
     stop_preview();
     #[cfg(target_os = "windows")]
     {
         let gen = PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        win_audio::play_preview_async(file.to_path_buf(), gen, &PREVIEW_GEN);
-        return;
+        PREVIEW_ACTIVE_GEN.store(gen, std::sync::atomic::Ordering::SeqCst);
+        let started = win_audio::play_preview_async(file.to_path_buf(), gen, &PREVIEW_GEN);
+        if !started {
+            PREVIEW_ACTIVE_GEN.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+        started
     }
     #[cfg(not(target_os = "windows"))]
-    if let Some(child) = spawn_player(file) {
-        if let Ok(mut g) = PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-            *g = Some(child);
+    {
+        if let Some(mut child) = spawn_player(file) {
+            if let Ok(mut g) = PREVIEW_CHILD
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+            {
+                *g = Some(child);
+                return true;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
         }
+        false
     }
 }
 
@@ -950,6 +1008,16 @@ mod tests {
         let g = player_args("gst-play-1.0", p);
         assert_eq!(g[0], "--quiet");
         assert!(g.contains(&"--no-interactive".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_stops_when_player_exits() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"]).spawn().unwrap();
+        child.wait().unwrap();
+        *PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap() = Some(child);
+        assert!(!preview_is_playing());
     }
 
     #[test]

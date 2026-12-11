@@ -1738,11 +1738,23 @@ pub fn message_from_row(v: &Value) -> Message {
             }
         }
         "chat.voice" | "chat.voice.msg" => {
+            let params = match c.get("params") {
+                Some(Value::String(s)) => parse_jsonish(s),
+                Some(v @ Value::Object(_)) => v.clone(),
+                _ => Value::Null,
+            };
+            // Ưu tiên bản M4A trong params; một số tin thoại không có href.
+            let m4a = str_of(&params, "m4a");
+            let href = if m4a.trim().is_empty() {
+                str_of(&c, "href").trim().to_string()
+            } else {
+                m4a.trim().to_string()
+            };
             attachment = Some(Attachment {
                 kind: "voice".into(),
-                url: str_of(&c, "href"),
+                url: href.clone(),
                 thumb: String::new(),
-                href: str_of(&c, "href"),
+                href,
                 title: text.clone(),
                 size: num_of(&c, "duration").max(num_of(&c, "length")),
                 detail: String::new(),
@@ -8538,6 +8550,39 @@ mod tests {
         assert_eq!(att.thumb, "https://t-f20-zpc.zdn.vn/1/thumb.jpg");
     }
 
+    #[test]
+    fn voice_attachment_uses_m4a_params_with_href_fallback() {
+        for kind in ["chat.voice", "chat.voice.msg"] {
+            for params in [
+                json!({"m4a": " https://v/clip.m4a "}),
+                json!(r#"{"m4a":" https://v/clip.m4a "}"#),
+            ] {
+                let m = message_from_row(&json!({
+                    "msg_type": kind,
+                    "content": json!({
+                        "href": "https://v/clip.amr",
+                        "params": params,
+                    }).to_string(),
+                }));
+                let att = m.attachment.unwrap();
+                assert_eq!(att.href, "https://v/clip.m4a");
+                assert_eq!(att.url, att.href);
+            }
+            for params in [Value::Null, json!("invalid json"), json!({"m4a": "  "})] {
+                let m = message_from_row(&json!({
+                    "msg_type": kind,
+                    "content": json!({
+                        "href": "https://v/clip.aac",
+                        "params": params,
+                    }).to_string(),
+                }));
+                let att = m.attachment.unwrap();
+                assert_eq!(att.href, "https://v/clip.aac");
+                assert_eq!(att.url, att.href);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn image_data_uri_tu_choi_url_khong_hop_le_truoc_network() {
         assert_eq!(image_data_uri("", 300).await, None);
@@ -8807,6 +8852,8 @@ mod tests {
             r#"{"params":"{\"m4a\":\"https://v/a.aac\",\"duration\":4096}"}"#,
         );
         assert_eq!(m.attachment.as_ref().unwrap().kind, "voice");
+        assert_eq!(m.attachment.as_ref().unwrap().href, "https://v/a.aac");
+        assert_eq!(m.attachment.as_ref().unwrap().url, "https://v/a.aac");
         assert_eq!(preview_text(&m), "[Tin nhắn thoại]");
 
         // 14. chat.doodle

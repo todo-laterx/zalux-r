@@ -266,6 +266,7 @@ impl RootShell {
             let had_modal_or_popover = self.store.update(cx, |s, cx| {
                 if s.playing_voice_url.is_some() {
                     s.playing_voice_url = None;
+                    s.playing_voice_started_at = None;
                     cx.notify();
                 }
                 let any = s.lightbox.is_some()

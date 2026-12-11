@@ -236,6 +236,8 @@ pub struct AppStore {
 
     // --- Trạng thái phát âm thanh Voice & Trình xem hồ sơ ---
     pub playing_voice_url: Option<String>,
+    pub playing_voice_started_at: Option<std::time::Instant>,
+    pub playing_voice_request: u64,
     pub profile_modal_open: bool,
     pub global_msg_search_hits: Vec<(String, api::Message)>,
     pub global_msg_search_limit: usize,
@@ -454,6 +456,8 @@ impl AppStore {
             forward_batch: None,
             msg_preview_modal: None,
             playing_voice_url: None,
+            playing_voice_started_at: None,
+            playing_voice_request: 0,
             profile_modal_open: false,
             global_msg_search_hits: Vec::new(),
             global_msg_search_limit: 20,
@@ -676,6 +680,8 @@ impl AppStore {
         self.saved_files.clear();
         self.downloading_files.clear();
         self.playing_voice_url = None;
+        self.playing_voice_started_at = None;
+        self.playing_voice_request = self.playing_voice_request.wrapping_add(1);
     }
 
     pub fn lang(&self) -> Lang {

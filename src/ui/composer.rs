@@ -24,8 +24,8 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{
-    Enter, Escape, Indent, IndentInline, InputEvent, MoveDown, MoveUp, RopeExt as _,
-    TextDecoration, Textarea, TextareaState,
+    Enter, Escape, Indent, IndentInline, InlineToken, InlineTokenContext, InputContent, InputEvent,
+    MoveDown, MoveUp, RopeExt as _, TextDecoration, Textarea, TextareaState,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -762,6 +762,32 @@ fn sync_editor_decorations(
     input.update(cx, |ed, cx| {
         ed.set_decorations(decs, cx);
     });
+    sync_composer_emoji_tokens(input, cx);
+}
+
+/// Đồng bộ các mã biểu cảm Zalo (`:v`, `:3`, `:D`, `:))`, `/-heart`… sau dấu cách, và emoji Unicode)
+/// thành `InlineToken` để `Textarea` vẽ trực tiếp ảnh sprite Zalo ngay trong ô nhập liệu mà vẫn giữ
+/// nguyên chuỗi văn bản gốc, con trỏ, Backspace, Undo/Redo và bộ gõ tiếng Việt IME.
+fn sync_composer_emoji_tokens(input: &Entity<TextareaState>, cx: &mut App) {
+    input.update(cx, |ed, cx| {
+        if ed.is_composing() {
+            return;
+        }
+        let text = ed.value().to_string();
+        let spans = api::find_composer_emoji_spans(&text);
+        let mut content = InputContent::new(text.clone());
+        for (range, pos) in spans {
+            if let Some(tok_text) = text.get(range.clone()) {
+                if let Ok(next) = content
+                    .clone()
+                    .with_token(range, InlineToken::new(pos, tok_text.to_string()))
+                {
+                    content = next;
+                }
+            }
+        }
+        let _ = ed.set_tokens(content, cx);
+    });
 }
 
 /// Thành phần khung soạn tin nhắn GPUI (sở hữu `TextareaState` đa dòng hỗ trợ `TextDecoration` tại chỗ).
@@ -809,6 +835,7 @@ impl ComposerView {
             draft_input.update(cx, |inp, cx| {
                 inp.set_value(init_draft, window, cx);
             });
+            sync_composer_emoji_tokens(&draft_input, cx);
         }
 
         let mut subs = Vec::new();
@@ -824,25 +851,7 @@ impl ComposerView {
                     if this.suppress_change || store_in.read(cx).is_active_group_send_locked() {
                         return;
                     }
-                    let is_composing = input.read(cx).is_composing();
-                    let mut val = input.read(cx).value().to_string();
-
-                    // Tự chuyển mã biểu cảm tức thì (vd `:D`, `:))`, `/-heart`) CHỈ KHI không đang IME composition
-                    // để bảo vệ tuyệt đối bộ gõ tiếng Việt fcitx5/unikey/bamboo trên Wayland.
-                    let fmt_open_now = store_in.read(cx).composer_fmt_open;
-                    if !is_composing && !fmt_open_now {
-                        if let Some(converted) = emoji_shortcode::convert_instant_shortcode(&val) {
-                            if converted != val {
-                                val = converted.clone();
-                                this.suppress_change = true;
-                                input.update(cx, |s, cx| {
-                                    s.set_value(converted, window, cx);
-                                    move_cursor_to_end(s, window, cx);
-                                });
-                                this.suppress_change = false;
-                            }
-                        }
-                    }
+                    let val = input.read(cx).value().to_string();
 
                     // Đồng bộ `store.draft` & `rich_styles_json` (giữ nguyên định dạng từng vùng chữ cũ).
                     // Chỉ gọi `cx.notify()` trên `AppStore` toàn cục khi hội thoại vừa có nháp mới / vừa xoá hết nháp
@@ -2822,12 +2831,38 @@ impl Render for ComposerView {
         } else {
             14.0
         };
+        let st_tok = self.store.clone();
+        let tok_size_px = (uniform_font_px * 1.32).round().clamp(18.0, 24.0);
+        let tok_sel_bg = pal.accent_soft;
+        let tok_fallback_fg = pal.text;
         let ta = Textarea::new(&self.draft_input)
             .font_family(cx.theme().font_family.clone())
             .text_size(px(uniform_font_px))
             .line_height(px((uniform_font_px * 1.42).round()))
             .appearance(false)
             .bordered(false)
+            .token(move |ctx: &InlineTokenContext, _window, cx| {
+                let pos = ctx.token().id().as_ref();
+                let cell = request_emoji_for_store(&st_tok, pos, cx);
+                let mut chip = div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .when(ctx.is_selected(), |d| d.bg(tok_sel_bg));
+                if let Some(cell) = cell {
+                    chip = chip.size(px(tok_size_px)).child(
+                        img(ImageSource::Render(cell))
+                            .size(px(tok_size_px))
+                            .object_fit(ObjectFit::Contain),
+                    );
+                } else {
+                    chip = chip
+                        .text_color(tok_fallback_fg)
+                        .child(ctx.token().label().clone());
+                }
+                chip
+            })
             .on_paste(move |clipboard, window, cx| {
                 let mut ext_paths: Vec<String> = Vec::new();
                 let mut has_image = false;

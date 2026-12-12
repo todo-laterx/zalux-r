@@ -1960,7 +1960,11 @@ impl PickerView {
                     let cell_img = request_emoji_for_store(&self.store, pos, cx);
                     let resolved = crate::emoji_shortcode::resolve_picker_insert(code, pos);
                     let st = self.store.clone();
-                    let ins = resolved.clone();
+                    let ins = if resolved.is_ascii() {
+                        format!("{resolved} ")
+                    } else {
+                        resolved.clone()
+                    };
 
                     // Chỉ hiển thị bộ sprite emoji Zalo — KHÔNG fallback sang font emoji hệ thống
                     // (tránh nhấp nháy giữa emoji vàng hệ thống và sprite Zalo khi đang giải mã).

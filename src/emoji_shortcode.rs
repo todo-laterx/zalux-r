@@ -41,13 +41,11 @@ const EMOTICONS: &[(&str, &str)] = &[
     (":p", "😛"),
     (":-p", "😛"),
     (";p", "😜"),
-    (":3", "😗"),
     (":*", "😘"),
     (":-*", "😘"),
     (":$", "😳"),
     (":|", "😐"),
     (":-|", "😐"),
-    (":v", "😏"),
     (":x", "😶"),
     (":z", "😴"),
     ("|-)", "😪"),
@@ -403,5 +401,9 @@ mod tests {
         assert_eq!(convert_instant_shortcode("https://zalo.me:8080"), None);
         // Wire emoticons khi gửi lên server Zalo.
         assert_eq!(to_zalo_wire_emoticons("Ê 😮 😄 😂 ❤️ 👍"), "Ê :o :D :)) /-heart /-strong");
+        // Giữ nguyên mã Zalo bản địa `:v` (Pac-Man) và `:3` (mặt mèo đỏ má), không đổi nhầm sang 😏/😗.
+        assert_eq!(lookup_shortcode(":v"), None);
+        assert_eq!(lookup_shortcode(":3"), None);
+        assert_eq!(convert_all_shortcodes("haha :v :3"), "haha :v :3");
     }
 }

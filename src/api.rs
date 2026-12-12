@@ -7440,6 +7440,96 @@ pub fn tokenize_emoji(text: &str) -> Vec<EmojiPart> {
     out
 }
 
+/// Tìm các khoảng byte `(range, sprite_pos)` của emoji/emoticon Zalo trong ô soạn tin để hiển thị
+/// trực tiếp bằng ảnh sprite Zalo (`InlineToken`) ngay trong `Textarea`:
+/// - Mã ASCII (`:v`, `:3`, `:D`, `:))`, `/-heart`, `<3`…): CHỈ khớp khi có ranh giới trái hợp lệ
+///   và ngay sau nó là khoảng trắng (`' '`, `'\n'`, `'\t'`), giúp người dùng gõ tự nhiên và thấy
+///   icon Zalo ngay sau khi bấm dấu cách (không cắt ngang khi đang gõ `:)` → `:))` hay `12:30`).
+/// - Emoji Unicode (chọn từ Emoji Picker hoặc dán vào): khớp ngay lập tức.
+pub fn find_composer_emoji_spans_with_map(
+    text: &str,
+    map: &HashMap<String, String>,
+) -> Vec<(std::ops::Range<usize>, String)> {
+    if text.is_empty() || map.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut prev_was_emoji = false;
+    while i < text.len() {
+        let first_ch = text[i..].chars().next().unwrap_or(' ');
+        if first_ch.is_whitespace() || first_ch == '\u{fe0f}' || first_ch == '\u{200d}' {
+            i += first_ch.len_utf8();
+            prev_was_emoji = false;
+            continue;
+        }
+        let mut hit: Option<(usize, String)> = None;
+        let max_len = 24.min(text.len() - i);
+        for len in (1..=max_len).rev() {
+            let end_idx = i + len;
+            if !text.is_char_boundary(end_idx) {
+                continue;
+            }
+            let slice = &text[i..end_idx];
+            if slice.chars().next_back().is_some_and(char::is_whitespace) {
+                continue;
+            }
+            // Không cắt đôi cụm grapheme có Variation Selector / ZWJ ở ngay phía sau.
+            if text[end_idx..]
+                .chars()
+                .next()
+                .is_some_and(|c| c == '\u{fe0f}' || c == '\u{200d}')
+            {
+                continue;
+            }
+            if slice.is_ascii() {
+                let right_is_ws = text[end_idx..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace);
+                if !right_is_ws || !is_emoji_sep_left(text, i, prev_was_emoji) {
+                    continue;
+                }
+                let pos = emoji_lookup(map, slice).or_else(|| {
+                    crate::emoji_shortcode::lookup_shortcode(slice)
+                        .and_then(|uni| emoji_lookup(map, &uni))
+                });
+                if let Some(pos) = pos {
+                    hit = Some((len, pos));
+                    break;
+                }
+            } else if let Some(pos) = emoji_lookup(map, slice) {
+                hit = Some((len, pos));
+                break;
+            }
+        }
+        if let Some((len, pos)) = hit {
+            out.push((i..i + len, pos));
+            i += len;
+            prev_was_emoji = true;
+        } else {
+            i += first_ch.len_utf8();
+            prev_was_emoji = false;
+        }
+    }
+    out
+}
+
+/// Tìm danh sách `(byte_range, sprite_pos)` cho ô soạn tin dựa trên bộ sprite Zalo đã nạp.
+pub fn find_composer_emoji_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    if EMOJI_PACK
+        .get()
+        .map(|p| p.sprite.is_empty())
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
+    let Some(map) = EMOJI_MAP.get() else {
+        return Vec::new();
+    };
+    find_composer_emoji_spans_with_map(text, map)
+}
+
 pub async fn send_sticker(tid: &str, sid: i64, cid: i64, kind: i64) -> Result<(), String> {
     let res = core()
         .send_sticker(tid, sid, cid, Some(kind))
@@ -9555,5 +9645,48 @@ mod tests {
                 assert_eq!(att.url, att.href);
             }
         }
+    }
+
+    #[test]
+    fn find_composer_emoji_spans_converts_ascii_only_after_whitespace_and_unicode_immediately() {
+        let mut map = HashMap::new();
+        map.insert(":v".to_string(), "-100px -0px".to_string());
+        map.insert(":3".to_string(), "-200px -0px".to_string());
+        map.insert(":D".to_string(), "-300px -0px".to_string());
+        map.insert("😄".to_string(), "-300px -0px".to_string());
+        map.insert("❤".to_string(), "-400px -0px".to_string());
+
+        // Chưa bấm space sau mã ASCII → chưa biến thành token.
+        assert!(find_composer_emoji_spans_with_map(":v", &map).is_empty());
+        assert!(find_composer_emoji_spans_with_map("haha :3", &map).is_empty());
+
+        // Bấm space (hoặc xuống dòng) sau mã ASCII → biến thành token sprite Zalo ngay.
+        assert_eq!(
+            find_composer_emoji_spans_with_map(":v ", &map),
+            vec![(0..2, "-100px -0px".to_string())]
+        );
+        assert_eq!(
+            find_composer_emoji_spans_with_map("haha :3 :D\n", &map),
+            vec![
+                (5..7, "-200px -0px".to_string()),
+                (8..10, "-300px -0px".to_string()),
+            ]
+        );
+
+        // Giờ giấc và URL không bao giờ bị nhận nhầm.
+        assert!(find_composer_emoji_spans_with_map("12:30 ", &map).is_empty());
+        assert!(find_composer_emoji_spans_with_map("https://zalo.me:3 ", &map).is_empty());
+
+        // Emoji Unicode (từ Emoji Picker hoặc dán vào) khớp ngay không cần space,
+        // và ôm trọn Variation Selector-16 (`❤️` = `❤` + `\u{fe0f}`) để không cắt đôi grapheme.
+        assert_eq!(
+            find_composer_emoji_spans_with_map("ok 😄", &map),
+            vec![(3.."ok 😄".len(), "-300px -0px".to_string())]
+        );
+        let heart = "❤️";
+        assert_eq!(
+            find_composer_emoji_spans_with_map(heart, &map),
+            vec![(0..heart.len(), "-400px -0px".to_string())]
+        );
     }
 }

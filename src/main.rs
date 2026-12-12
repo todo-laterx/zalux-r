@@ -20,7 +20,7 @@ mod system;
 #[allow(dead_code)]
 mod ui;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -53,8 +53,10 @@ fn open_main_window(
     icon: Option<Arc<image::RgbaImage>>,
     main_win: Rc<RefCell<Option<WindowHandle<Root>>>>,
     reopening_main: Rc<RefCell<bool>>,
+    tray_bounds: Option<WindowBounds>,
     cx: &mut App,
 ) {
+    *reopening_main.borrow_mut() = true;
     let (logged_in, me_name) = {
         let s = store.read(cx);
         (s.logged_in, s.me.name.trim().to_string())
@@ -78,6 +80,15 @@ fn open_main_window(
         "Zalux".to_string()
     };
 
+    let window_bounds = tray_bounds
+        .filter(|saved| {
+            logged_in
+                && cx
+                    .displays()
+                    .iter()
+                    .any(|d| d.bounds().intersects(&saved.get_bounds()))
+        })
+        .unwrap_or(window_bounds);
     let opts = WindowOptions {
         window_bounds: Some(window_bounds),
         titlebar: Some(TitlebarOptions {
@@ -465,6 +476,7 @@ fn main() {
 
         let main_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
         let reopening_main: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+        let hidden_by_tray = Rc::new(Cell::new(false));
         let incoming_win: Rc<RefCell<Option<WindowHandle<ui::call_window::IncomingCallWindowView>>>> =
             Rc::new(RefCell::new(None));
         let active_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
@@ -473,74 +485,73 @@ fn main() {
         {
             let main_win_sub = main_win.clone();
             let reopening_sub = reopening_main.clone();
+            let hidden_sub = hidden_by_tray.clone();
+            let mut tray_bounds = None;
             let incoming_win_sub = incoming_win.clone();
             let active_win_sub = active_win.clone();
             let boot_win_sub = boot_win.clone();
             let icon_sub = app_icon.clone();
             cx.subscribe(&store, move |store, ev: &app::AppEvent, cx| match ev {
-                app::AppEvent::FocusMainWindow => {
+                app::AppEvent::FocusMainWindow
+                | app::AppEvent::ToggleMainWindow
+                | app::AppEvent::TrayUnavailable
+                | app::AppEvent::LoggedInChanged(false) => {
                     let existing = *main_win_sub.borrow();
+                    if system::is_quitting() || *reopening_sub.borrow() {
+                        return;
+                    }
+                    if existing.is_some()
+                        && matches!(ev, app::AppEvent::TrayUnavailable | app::AppEvent::LoggedInChanged(false))
+                    {
+                        return;
+                    }
+                    hidden_sub.set(false);
                     if let Some(h) = existing {
                         let is_active = h
                             .update(cx, |_, window, _| window.is_window_active())
                             .unwrap_or(false);
-                        if is_active {
+                        let hide = is_active
+                            && matches!(ev, app::AppEvent::ToggleMainWindow)
+                            && system::SystemManager::tray_available();
+                        if is_active && !hide {
                             return;
                         }
-                        // Trên Linux/Wayland, GPUI chưa hỗ trợ `window.activate_window()` nên cửa sổ
-                        // bị thu nhỏ hoặc nằm sau cửa sổ khác sẽ không nổi lên. Lưu hình học rồi
-                        // tạo lại surface sạch (giữ nguyên toàn bộ `AppStore`) để Wayland map & focus.
-                        #[cfg(target_os = "linux")]
-                        {
-                            let logged_in = store.read(cx).logged_in;
-                            let _ = h.update(cx, |_, window, _| {
-                                if logged_in {
-                                    let vp = window.viewport_size();
-                                    system::SystemManager::save_window_geometry(
-                                        f32::from(vp.width) as f64,
-                                        f32::from(vp.height) as f64,
-                                        window.is_maximized(),
-                                    );
-                                }
-                                window.remove_window();
-                            });
-                            *reopening_sub.borrow_mut() = true;
-                            *main_win_sub.borrow_mut() = None;
-                            open_main_window(
-                                store.clone(),
-                                &boot_win_sub,
-                                icon_sub.clone(),
-                                main_win_sub.clone(),
-                                reopening_sub.clone(),
-                                cx,
-                            );
-                        }
+                        // Wayland cần tạo lại surface để đưa cửa sổ lên trước.
                         #[cfg(not(target_os = "linux"))]
-                        {
-                            if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
-                                cx.activate(true);
-                            } else {
-                                *main_win_sub.borrow_mut() = None;
-                                open_main_window(
-                                    store.clone(),
-                                    &boot_win_sub,
-                                    icon_sub.clone(),
-                                    main_win_sub.clone(),
-                                    reopening_sub.clone(),
-                                    cx,
+                        if !hide && h.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                            cx.activate(true);
+                            return;
+                        }
+                        // GPUI gọi on_window_closed ngay trong h.update.
+                        hidden_sub.set(hide);
+                        *reopening_sub.borrow_mut() = !hide;
+                        let logged_in = store.read(cx).logged_in;
+                        let _ = h.update(cx, |_, window, _| {
+                            if logged_in {
+                                tray_bounds = Some(window.window_bounds());
+                                let vp = window.viewport_size();
+                                system::SystemManager::save_window_geometry(
+                                    f32::from(vp.width) as f64,
+                                    f32::from(vp.height) as f64,
+                                    window.is_maximized(),
                                 );
                             }
+                            window.remove_window();
+                        });
+                        *main_win_sub.borrow_mut() = None;
+                        if hide {
+                            return;
                         }
-                    } else {
-                        open_main_window(
-                            store.clone(),
-                            &boot_win_sub,
-                            icon_sub.clone(),
-                            main_win_sub.clone(),
-                            reopening_sub.clone(),
-                            cx,
-                        );
                     }
+                    open_main_window(
+                        store.clone(),
+                        &boot_win_sub,
+                        icon_sub.clone(),
+                        main_win_sub.clone(),
+                        reopening_sub.clone(),
+                        tray_bounds.take(),
+                        cx,
+                    );
                 }
                 app::AppEvent::QuitApp => {
                     if let Some(h) = *main_win_sub.borrow() {
@@ -609,6 +620,7 @@ fn main() {
         {
             let main_win_closed = main_win.clone();
             let reopening_closed = reopening_main.clone();
+            let hidden_closed = hidden_by_tray.clone();
             let store_closed = store.clone();
             cx.on_window_closed(move |cx, win_id| {
                 let mut guard = main_win_closed.borrow_mut();
@@ -622,7 +634,8 @@ fn main() {
                     return;
                 }
 
-                let keep_in_tray = store_closed.read(cx).shell_settings.minimize_to_tray
+                let keep_in_tray = (hidden_closed.get()
+                    || store_closed.read(cx).shell_settings.minimize_to_tray)
                     && system::SystemManager::tray_available();
                 if cx.windows().is_empty() && (system::is_quitting() || !keep_in_tray) {
                     let had_sync = api::force_stop_sync_now();
@@ -675,15 +688,43 @@ fn main() {
             .detach();
         }
 
-        open_main_window(
-            store.clone(),
-            &boot_win,
-            app_icon.clone(),
-            main_win.clone(),
-            reopening_main.clone(),
-            cx,
-        );
-        cx.activate(true);
+        let start_minimized = store.read(cx).shell_settings.start_minimized
+            && !selftest::is_headless_self_test();
+        if start_minimized && boot_win.has_saved_session {
+            system::SystemManager::set_window_focused(false);
+            hidden_by_tray.set(true);
+            // DBus và Shell_NotifyIcon đăng ký bất đồng bộ. Không chặn luồng giao diện.
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                for _ in 0..20 {
+                    if system::SystemManager::tray_available() || !hidden_by_tray.get() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(50))
+                        .await;
+                }
+                let stay_hidden = system::should_start_hidden(
+                    start_minimized,
+                    boot_win.has_saved_session,
+                    system::SystemManager::tray_available(),
+                );
+                if hidden_by_tray.get() && !stay_hidden {
+                    store.update(cx, |_, cx| cx.emit(app::AppEvent::FocusMainWindow));
+                }
+            })
+            .detach();
+        } else {
+            open_main_window(
+                store.clone(),
+                &boot_win,
+                app_icon.clone(),
+                main_win.clone(),
+                reopening_main.clone(),
+                None,
+                cx,
+            );
+            cx.activate(true);
+        }
     });
 
     drop(_tokio_guard);

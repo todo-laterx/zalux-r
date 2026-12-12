@@ -2487,9 +2487,13 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
     }
 
     match action {
-        "show-main" | "focus-main-window" => {
+        "show-main" | "focus-main-window" | "toggle-main" | "tray-unavailable" => {
             store.update(cx, |_, cx| {
-                cx.emit(AppEvent::FocusMainWindow);
+                cx.emit(match action {
+                    "toggle-main" => AppEvent::ToggleMainWindow,
+                    "tray-unavailable" => AppEvent::TrayUnavailable,
+                    _ => AppEvent::FocusMainWindow,
+                });
             });
         }
         "quit" => {

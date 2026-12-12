@@ -3101,6 +3101,7 @@ impl SettingsModalView {
         );
 
         let st_auto = self.store.clone();
+        let st_start_minimized = self.store.clone();
         let st_upd = self.store.clone();
         let st_tray = self.store.clone();
 
@@ -3133,6 +3134,32 @@ impl SettingsModalView {
                 pal,
                 move |v, window, cx| {
                     apply_shell_patch(&st_auto, json!({ "autostart": v }), Some(window), cx);
+                },
+            ))
+            .child(grouped_toggle_row(
+                "set-sys-start-minimized",
+                IconKind::Bell,
+                t(
+                    lang,
+                    "Khởi động thu nhỏ xuống khay",
+                    "Start minimized to tray",
+                ),
+                t(
+                    lang,
+                    "Khi đã đăng nhập, bấm biểu tượng trên khay để mở cửa sổ chat",
+                    "When signed in, click the tray icon to open the chat window",
+                ),
+                cfg.start_minimized,
+                !SystemManager::tray_available() && !cfg.start_minimized,
+                true,
+                pal,
+                move |v, window, cx| {
+                    apply_shell_patch(
+                        &st_start_minimized,
+                        json!({ "start_minimized": v }),
+                        Some(window),
+                        cx,
+                    );
                 },
             ))
             .child(grouped_toggle_row(

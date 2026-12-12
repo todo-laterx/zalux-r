@@ -96,6 +96,17 @@ pub fn tray_available() -> bool {
     TRAY_ALIVE.load(Ordering::SeqCst)
 }
 
+fn note_tray_unavailable() {
+    if TRAY_ALIVE.swap(false, ORDERING) && !super::is_quitting() {
+        if let Some(tx) = EVENT_TX.get() {
+            let _ = tx.send((
+                "system-event".to_string(),
+                serde_json::json!({ "action": "tray-unavailable" }),
+            ));
+        }
+    }
+}
+
 pub fn badge_label(count: i64) -> String {
     if count <= 0 {
         String::new()
@@ -359,11 +370,20 @@ mod platform {
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
-            self.emit(json!({ "action": "show-main" }));
+            self.emit(json!({ "action": "toggle-main" }));
         }
 
         fn secondary_activate(&mut self, _x: i32, _y: i32) {
-            self.emit(json!({ "action": "show-main" }));
+            self.emit(json!({ "action": "toggle-main" }));
+        }
+
+        fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+            super::note_tray_unavailable();
+            true
+        }
+
+        fn watcher_online(&self) {
+            TRAY_ALIVE.store(true, ORDERING);
         }
 
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -437,7 +457,7 @@ mod platform {
                                 .await
                                 .is_none()
                             {
-                                TRAY_ALIVE.store(false, ORDERING);
+                                super::note_tray_unavailable();
                                 break;
                             }
                         }
@@ -473,7 +493,7 @@ mod platform {
         HWND_MESSAGE, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
         RegisterClassW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
     };
 
     use super::{
@@ -629,8 +649,13 @@ mod platform {
         match msg {
             WM_TRAYICON => {
                 let ev = (lparam as u32) & 0xffff;
-                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                    emit_action(json!({ "action": "show-main" }));
+                // DOWN, UP, DBLCLK, UP chỉ được đổi trạng thái một lần.
+                static DOUBLE_CLICK: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if ev == WM_LBUTTONDOWN || ev == WM_LBUTTONDBLCLK {
+                    DOUBLE_CLICK.store(ev == WM_LBUTTONDBLCLK, ORDERING);
+                } else if ev == WM_LBUTTONUP && !DOUBLE_CLICK.swap(false, ORDERING) {
+                    emit_action(json!({ "action": "toggle-main" }));
                 } else if ev == WM_RBUTTONUP {
                     show_context_menu(hwnd);
                 }
@@ -735,7 +760,7 @@ mod platform {
                     DispatchMessageW(&msg);
                 }
 
-                TRAY_ALIVE.store(false, ORDERING);
+                super::note_tray_unavailable();
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 if !current_icon.is_null() {
                     DestroyIcon(current_icon);

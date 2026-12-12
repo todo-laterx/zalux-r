@@ -141,21 +141,20 @@ fn restore_legacy_secrets(
 ) -> Option<(String, String)> {
     let cookies = std::mem::take(&mut sess.cookies);
     let file_secret = sess.secret_key.take().filter(|s| !s.is_empty());
-    if cookies.is_empty() && file_secret.is_none() {
-        return None;
-    }
-    let secret = load_legacy_secret().or(file_secret);
-    let migration = match (master_key, secret.as_deref()) {
-        (Some(key), Some(secret)) if !cookies.is_empty() => crate::vault::encrypt_session_secrets(
-            key, &sess.uid, secret, &cookies,
-        )
+    let secret = match load_legacy_secret().or(file_secret) {
+        Some(secret) if !cookies.is_empty() => secret,
+        _ => {
+            let _ = events.send(("legacy-session-incomplete".into(), Value::Null));
+            return None;
+        }
+    };
+    let migration = master_key
+        .ok_or_else(|| "OS Keyring chưa sẵn sàng".to_string())
+        .and_then(|key| crate::vault::encrypt_session_secrets(key, &sess.uid, &secret, &cookies))
         .and_then(|enc| {
             sess.encrypted_secrets = Some(enc);
             write_session(data_dir, sess)
-        }),
-        (None, _) => Err("OS Keyring chưa sẵn sàng".to_string()),
-        _ => Err("thiếu thông tin phiên cũ".to_string()),
-    };
+        });
     match migration {
         Ok(()) => clear_legacy_secret(),
         Err(e) => {
@@ -163,7 +162,7 @@ fn restore_legacy_secrets(
             let _ = events.send(("legacy-session-unencrypted".into(), Value::Null));
         }
     }
-    Some((secret?, cookies))
+    Some((secret, cookies))
 }
 
 impl AppCore {
@@ -733,7 +732,7 @@ impl AppCore {
         .unwrap_or_else(|e| Err(e.to_string()));
 
         // 4. Xoá thư mục tài khoản + tệp tạm trên luồng blocking (an toàn trên Windows NTFS).
-        let wipe_result = if wipe {
+        let data_result = if wipe {
             tokio::task::spawn_blocking(move || {
                 // Giữ lỗi đầu tiên nhưng vẫn tiếp tục dọn các tệp còn lại.
                 let mut result = db_result;
@@ -773,15 +772,26 @@ impl AppCore {
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
         } else {
-            Ok(())
+            db_result
         };
         let removed = std::fs::remove_file(session_path(&self.data_dir));
         clear_legacy_secret();
-        if let Err(e) = cleanup_result(SESSION_FILE, removed).and(wipe_result) {
+        if let Err(e) = cleanup_result(SESSION_FILE, removed) {
             self.emit("logged-out", json!({}));
+            if let Err(data_error) = data_result {
+                eprintln!("[session] lỗi dọn dữ liệu khi đăng xuất: {data_error}");
+            }
             return Err(format!(
-                "Đã thoát phiên trên máy nhưng chưa xoá hết dữ liệu: {e}"
+                "Không xoá được {e}. Ứng dụng có thể tự nạp lại phiên khi mở lần sau."
             ));
+        }
+        if let Err(e) = data_result {
+            self.emit("logged-out", json!({}));
+            return Err(if wipe {
+                format!("Đã thoát phiên trên máy nhưng chưa xoá hết dữ liệu: {e}")
+            } else {
+                format!("Đã thoát phiên nhưng chưa đóng được cơ sở dữ liệu tài khoản: {e}")
+            });
         }
         if wipe {
             self.emit("data-wiped", json!({}));
@@ -920,6 +930,28 @@ mod tests {
             crate::vault::decrypt_session_secrets(&key, &saved.uid, &enc).unwrap(),
             credentials
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn incomplete_legacy_session_requests_qr_instead_of_keyring_retry() {
+        let dir = test_dir("incomplete-legacy");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for (secret_key, cookies) in [(Some("test-key".into()), ""), (None, "test=cookie")] {
+            let mut sess = SessionFile {
+                uid: "1000000001".into(),
+                secret_key,
+                cookies: cookies.into(),
+                ..Default::default()
+            };
+            assert!(restore_legacy_secrets(&dir, &mut sess, Some(&[7; 32]), &tx).is_none());
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                ("legacy-session-incomplete".into(), Value::Null)
+            );
+            assert!(rx.try_recv().is_err());
+            assert!(!session_path(&dir).exists());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1067,6 +1099,49 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn logout_warns_of_session_restore_when_session_file_cannot_be_removed() {
+        for wipe in [false, true] {
+            let dir = test_dir("session-removal");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let core = AppCore::new(dir.clone(), tx).unwrap();
+            AppCore::lock(&core.ctx).unwrap().uid = Some("1000000001".into());
+            // Buộc remove_file thất bại trên mọi nền tảng.
+            std::fs::create_dir(session_path(&dir)).unwrap();
+            let error = core.logout(wipe).await.unwrap_err();
+            assert!(error.contains("session.json") && error.contains("nạp lại phiên"));
+            assert!(!error.contains("Đã thoát phiên"));
+            assert!(core.current_uid().is_none());
+            let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|(event, _)| event)
+                .collect();
+            assert!(events.iter().any(|e| e == "logged-out"));
+            assert!(!events.iter().any(|e| e == "data-wiped"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn normal_logout_reports_db_close_failure_and_still_removes_session() {
+        let dir = test_dir("logout-db-error");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).unwrap();
+        std::fs::write(session_path(&dir), b"{}").unwrap();
+        // Làm hỏng khoá riêng của DB thử nghiệm để switch_to_empty() trả lỗi.
+        let conn = core.db.conn.clone();
+        let thread = std::thread::spawn(move || {
+            let _guard = conn.lock().unwrap();
+            panic!("poison test DB lock");
+        });
+        assert!(thread.join().is_err());
+        let error = core.logout(false).await.unwrap_err();
+        assert!(error.contains("SQLite"));
+        assert!(!session_path(&dir).exists());
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|(event, _)| event == "logged-out"));
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

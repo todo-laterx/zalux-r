@@ -516,6 +516,14 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             chat_actions::load_threads(store.clone(), cx);
         }
         "system-event" => handle_system_event(store, payload, cx),
+        "legacy-session-incomplete" => store.update(cx, |s, cx| {
+            let msg = i18n::t(
+                s.lang(),
+                "Phiên cũ thiếu thông tin đăng nhập. Hãy quét mã QR để đăng nhập lại.",
+                "The saved session is incomplete. Scan the QR code to sign in again.",
+            );
+            s.show_toast(msg, true, cx);
+        }),
         "legacy-session-unencrypted" => store.update(cx, |s, cx| {
             let msg = i18n::t(
                 s.lang(),

@@ -143,6 +143,21 @@ pub struct ShellSettings {
     pub allow_unencrypted_storage: bool,
     /// Bật hiển thị trạng thái "Đã xem" trên tài khoản để đồng bộ trạng thái đã xem với đối phương (mặc định `true`).
     pub account_display_seen: bool,
+    /// Ghi nhớ trạng thái thanh định dạng `Aa` và kiểu chữ mặc định khi khởi động lại app.
+    pub composer_fmt: ComposerFmtPrefs,
+}
+
+/// Trạng thái định dạng văn bản giàu `Aa` được lưu bền vững trong `shell-settings.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComposerFmtPrefs {
+    pub open: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub font_size: Option<u8>,
+    pub color: Option<String>,
 }
 
 pub fn default_quick_react_bar() -> Vec<String> {
@@ -184,6 +199,7 @@ impl Default for ShellSettings {
             download_dir: String::new(),
             allow_unencrypted_storage: false,
             account_display_seen: true,
+            composer_fmt: ComposerFmtPrefs::default(),
         }
     }
 }
@@ -314,6 +330,48 @@ impl ShellSettings {
                             .collect();
                         if !next.is_empty() {
                             out.quick_react_bar = next;
+                        }
+                    }
+                }
+                "composer_fmt" => {
+                    if let Some(obj) = v.as_object() {
+                        if let Some(b) = obj.get("open").and_then(|x| x.as_bool()) {
+                            out.composer_fmt.open = b;
+                        }
+                        if let Some(b) = obj.get("bold").and_then(|x| x.as_bool()) {
+                            out.composer_fmt.bold = b;
+                        }
+                        if let Some(b) = obj.get("italic").and_then(|x| x.as_bool()) {
+                            out.composer_fmt.italic = b;
+                        }
+                        if let Some(b) = obj.get("underline").and_then(|x| x.as_bool()) {
+                            out.composer_fmt.underline = b;
+                        }
+                        if let Some(b) = obj.get("strike").and_then(|x| x.as_bool()) {
+                            out.composer_fmt.strike = b;
+                        }
+                        if let Some(fs_val) = obj.get("font_size") {
+                            if fs_val.is_null() {
+                                out.composer_fmt.font_size = None;
+                            } else if let Some(n) = fs_val.as_u64() {
+                                if matches!(n, 13 | 18) {
+                                    out.composer_fmt.font_size = Some(n as u8);
+                                }
+                            }
+                        }
+                        if let Some(c_val) = obj.get("color") {
+                            if c_val.is_null() {
+                                out.composer_fmt.color = None;
+                            } else if let Some(s) = c_val.as_str() {
+                                let clean = s.trim().trim_start_matches('#').to_ascii_lowercase();
+                                if clean.is_empty() {
+                                    out.composer_fmt.color = None;
+                                } else if clean.len() == 6
+                                    && clean.bytes().all(|b| b.is_ascii_hexdigit())
+                                {
+                                    out.composer_fmt.color = Some(clean);
+                                }
+                            }
                         }
                     }
                 }
@@ -858,11 +916,23 @@ mod tests {
             download_dir: String::new(),
             allow_unencrypted_storage: false,
             account_display_seen: true,
+            composer_fmt: ComposerFmtPrefs {
+                open: true,
+                bold: true,
+                italic: true,
+                underline: false,
+                strike: false,
+                font_size: Some(18),
+                color: Some("db342e".into()),
+            },
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 25);
+        assert_eq!(obj.len(), 26);
+        assert_eq!(v["composer_fmt"]["open"], true);
+        assert_eq!(v["composer_fmt"]["bold"], true);
+        assert_eq!(v["composer_fmt"]["color"], "db342e");
         assert_eq!(v["allow_unencrypted_storage"], false);
         assert_eq!(v["account_display_seen"], true);
         assert_eq!(v["theme"], "light");

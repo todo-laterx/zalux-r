@@ -326,8 +326,16 @@ impl AppStore {
             pin_matched_tids: HashSet::new(),
             draft: String::new(),
             pending_attachments: Vec::new(),
-            composer_fmt_open: false,
-            composer_fmt: ComposerFmt::default(),
+            composer_fmt_open: settings.composer_fmt.open,
+            composer_fmt: ComposerFmt {
+                bold: settings.composer_fmt.bold,
+                italic: settings.composer_fmt.italic,
+                underline: settings.composer_fmt.underline,
+                strike: settings.composer_fmt.strike,
+                font_size: settings.composer_fmt.font_size,
+                color: settings.composer_fmt.color.clone(),
+                ..Default::default()
+            },
             rich_styles_json: None,
             thread_drafts: HashMap::new(),
             typing_until: 0,
@@ -651,8 +659,16 @@ impl AppStore {
 
         self.draft.clear();
         self.pending_attachments.clear();
-        self.composer_fmt_open = false;
-        self.composer_fmt.clear();
+        self.composer_fmt_open = self.shell_settings.composer_fmt.open;
+        self.composer_fmt = ComposerFmt {
+            bold: self.shell_settings.composer_fmt.bold,
+            italic: self.shell_settings.composer_fmt.italic,
+            underline: self.shell_settings.composer_fmt.underline,
+            strike: self.shell_settings.composer_fmt.strike,
+            font_size: self.shell_settings.composer_fmt.font_size,
+            color: self.shell_settings.composer_fmt.color.clone(),
+            ..Default::default()
+        };
         self.rich_styles_json = None;
         self.thread_drafts.clear();
         self.typing_until = 0;
@@ -867,6 +883,39 @@ impl AppStore {
         self.pending_attachments.clear();
         self.composer_fmt.clear_content();
         self.rich_styles_json = None;
+    }
+
+    /// Lưu nền trạng thái mở thanh `Aa` và kiểu chữ mặc định (`B/I/U/S/cỡ/màu`) vào `shell-settings.json`
+    /// để giữ nguyên khi khởi động lại phần mềm (không chặn luồng UI chính).
+    pub fn persist_composer_fmt_prefs(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let prefs = system::window_state::ComposerFmtPrefs {
+            open: self.composer_fmt_open,
+            bold: self.composer_fmt.bold,
+            italic: self.composer_fmt.italic,
+            underline: self.composer_fmt.underline,
+            strike: self.composer_fmt.strike,
+            font_size: self.composer_fmt.font_size,
+            color: self.composer_fmt.color.clone().filter(|c| !c.is_empty()),
+        };
+        if self.shell_settings.composer_fmt == prefs {
+            return;
+        }
+        self.shell_settings.composer_fmt = prefs.clone();
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        crate::app::spawn_bg(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if SAVE_SEQ.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                let _ = system::window_state::update_settings(&serde_json::json!({
+                    "composer_fmt": prefs
+                }));
+            })
+            .await;
+        });
     }
 
     pub fn unread_total(&self) -> i64 {

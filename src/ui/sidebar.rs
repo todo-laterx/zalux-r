@@ -26,6 +26,7 @@ use gpui::{
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
@@ -1951,7 +1952,42 @@ impl SidebarView {
                 .w_full()
                 .h_full();
 
-                list_col = list_col.child(vlist);
+                let thumb_bg = if pal.is_dark {
+                    hexa(0x94a3b8, 0.34)
+                } else {
+                    hexa(0x64748b, 0.30)
+                };
+                let thumb_hover = if pal.is_dark {
+                    hexa(0xcbd5e1, 0.56)
+                } else {
+                    hexa(0x475569, 0.52)
+                };
+                let thumb_active = if pal.is_dark {
+                    hexa(0xe2e8f0, 0.72)
+                } else {
+                    hexa(0x334155, 0.68)
+                };
+                let sidebar_scrollbar = Scrollbar::vertical(&self.thread_scroll)
+                    .id("sidebar-threads-scrollbar")
+                    .mode(ScrollbarMode::Always)
+                    .styles(move |styles| {
+                        styles
+                            .track(|s| s.bg(gpui::transparent_black()))
+                            .thumb(move |s| s.bg(thumb_bg))
+                            .thumb_hover(move |s| s.bg(thumb_hover))
+                            .thumb_active(move |s| s.bg(thumb_active))
+                    });
+
+                list_col = list_col.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .overflow_hidden()
+                        .child(vlist)
+                        .child(sidebar_scrollbar),
+                );
             }
 
             list_col.into_any_element()

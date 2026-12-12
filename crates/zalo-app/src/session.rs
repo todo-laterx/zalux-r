@@ -1,7 +1,7 @@
 //! Quản lý phiên đăng nhập, xác thực mã QR và lưu trữ khoá phiên qua OS Keyring.
 //!
 //! - Secret Service: service `me.zalo.lite.unofficial`, user `session`.
-//! - Fallback plaintext `session.json` chỉ khi keyring không dùng được (có cảnh báo).
+//! - Cảnh báo khi chưa thể mã hoá thông tin đăng nhập trong `session.json` cũ.
 //! - Không log `secret_key`/cookie.
 
 use std::path::{Path, PathBuf};
@@ -130,6 +130,40 @@ fn write_session(data_dir: &Path, sess: &SessionFile) -> Result<(), String> {
     drop(f);
     std::fs::rename(&tmp, &path).map_err(|e| format!("đổi tên {}: {e}", path.display()))?;
     Ok(())
+}
+
+/// Chỉ xoá khoá cũ sau khi đã thay thế session.json thành công.
+fn restore_legacy_secrets(
+    data_dir: &Path,
+    sess: &mut SessionFile,
+    master_key: Option<&[u8; 32]>,
+    events: &crate::EventTx,
+) -> Option<(String, String)> {
+    let cookies = std::mem::take(&mut sess.cookies);
+    let file_secret = sess.secret_key.take().filter(|s| !s.is_empty());
+    if cookies.is_empty() && file_secret.is_none() {
+        return None;
+    }
+    let secret = load_legacy_secret().or(file_secret);
+    let migration = match (master_key, secret.as_deref()) {
+        (Some(key), Some(secret)) if !cookies.is_empty() => crate::vault::encrypt_session_secrets(
+            key, &sess.uid, secret, &cookies,
+        )
+        .and_then(|enc| {
+            sess.encrypted_secrets = Some(enc);
+            write_session(data_dir, sess)
+        }),
+        (None, _) => Err("OS Keyring chưa sẵn sàng".to_string()),
+        _ => Err("thiếu thông tin phiên cũ".to_string()),
+    };
+    match migration {
+        Ok(()) => clear_legacy_secret(),
+        Err(e) => {
+            eprintln!("[session] chưa mã hoá được session.json cũ: {e}");
+            let _ = events.send(("legacy-session-unencrypted".into(), Value::Null));
+        }
+    }
+    Some((secret?, cookies))
 }
 
 impl AppCore {
@@ -509,6 +543,7 @@ impl AppCore {
             .or_else(|| self.db.current_owner_uid());
         let data_dir = self.data_dir.clone();
         let db = self.db.clone();
+        let events = self.events.clone();
         let loaded = tokio::task::spawn_blocking(move || {
             let mut sess = read_session(&data_dir)?;
             let master_key = crate::vault::load_or_create_master_key();
@@ -523,30 +558,7 @@ impl AppCore {
                     }
                 }
             } else {
-                // Phiên bản cũ (secret trong entry keyring `session` hoặc plaintext + cookies plaintext):
-                // tự động migrate nguyên tử sang `encrypted_secrets` (AES-256-GCM) không cần quét QR lại.
-                let secret = load_legacy_secret()
-                    .or_else(|| sess.secret_key.clone().filter(|s| !s.is_empty()))?;
-                let cookies = sess.cookies.clone();
-                if cookies.is_empty() {
-                    return None;
-                }
-                if let Some(mk) = master_key {
-                    if let Ok(enc) =
-                        crate::vault::encrypt_session_secrets(&mk, &sess.uid, &secret, &cookies)
-                    {
-                        sess.encrypted_secrets = Some(enc);
-                        sess.secret_key = None;
-                        sess.cookies.clear();
-                        if let Err(e) = write_session(&data_dir, &sess) {
-                            eprintln!("[session] không ghi được migrate session.json: {e}");
-                        } else {
-                            clear_legacy_secret();
-                            eprintln!("[session] đã nâng cấp session.json sang mã hoá AES-256-GCM (OS Keyring)");
-                        }
-                    }
-                }
-                (secret, cookies)
+                restore_legacy_secrets(&data_dir, &mut sess, master_key.as_ref(), &events)?
             };
 
             if secret.is_empty() || cookies.is_empty() {
@@ -709,22 +721,24 @@ impl AppCore {
         //    CHỈ chạy `wipe_all()` khi không có thư mục tài khoản riêng (fallback hiếm trên DB legacy/in-memory).
         let db_close = self.db.clone();
         let wipe_fallback_sql = wipe && !is_isolated_account_dir;
-        let _ = tokio::task::spawn_blocking(move || {
-            if wipe_fallback_sql {
-                let _ = db_close.wipe_all();
-            }
-            let _ = db_close.switch_to_empty();
+        let db_result = tokio::task::spawn_blocking(move || {
+            let result = if wipe_fallback_sql {
+                db_close.wipe_all()
+            } else {
+                Ok(())
+            };
+            result.and(db_close.switch_to_empty())
         })
-        .await;
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
 
         // 4. Xoá thư mục tài khoản + tệp tạm trên luồng blocking (an toàn trên Windows NTFS).
-        if wipe {
-            let acct_rm = acct_dir.clone();
-            let data_rm = data_dir.clone();
-            let accounts_root_rm = accounts_root.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+        let wipe_result = if wipe {
+            tokio::task::spawn_blocking(move || {
+                // Giữ lỗi đầu tiên nhưng vẫn tiếp tục dọn các tệp còn lại.
+                let mut result = db_result;
                 if is_isolated_account_dir {
-                    remove_dir_windows_safe(&acct_rm, &accounts_root_rm);
+                    result = result.and(remove_dir_windows_safe(&acct_dir, &accounts_root));
                 }
                 for name in [
                     "sync.log",
@@ -737,28 +751,38 @@ impl AppCore {
                     "app.log.old",
                     "zalux-packs.json",
                 ] {
-                    let _ = std::fs::remove_file(acct_rm.join(name));
-                    let _ = std::fs::remove_file(data_rm.join(name));
+                    if is_isolated_account_dir {
+                        let removed = std::fs::remove_file(acct_dir.join(name));
+                        result = result.and(cleanup_result(name, removed));
+                    }
+                    let removed = std::fs::remove_file(data_dir.join(name));
+                    result = result.and(cleanup_result(name, removed));
                 }
                 // `app.log` đang được stderr của tiến trình ghi vào → cắt rỗng thay vì xoá.
-                if let Ok(f) = std::fs::OpenOptions::new()
+                let truncate = std::fs::OpenOptions::new()
                     .write(true)
-                    .open(data_rm.join("app.log"))
-                {
-                    let _ = f.set_len(0);
-                }
+                    .open(data_dir.join("app.log"))
+                    .and_then(|f| f.set_len(0));
+                result = result.and(cleanup_result("app.log", truncate));
                 for sub in ["rich-cache", "paste"] {
-                    let _ = std::fs::remove_dir_all(data_rm.join(sub));
+                    let removed = std::fs::remove_dir_all(data_dir.join(sub));
+                    result = result.and(cleanup_result(sub, removed));
                 }
+                result
             })
-            .await;
-        }
-        match std::fs::remove_file(session_path(&self.data_dir)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("xoá session.json: {e}")),
-        }
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+        } else {
+            Ok(())
+        };
+        let removed = std::fs::remove_file(session_path(&self.data_dir));
         clear_legacy_secret();
+        if let Err(e) = cleanup_result(SESSION_FILE, removed).and(wipe_result) {
+            self.emit("logged-out", json!({}));
+            return Err(format!(
+                "Đã thoát phiên trên máy nhưng chưa xoá hết dữ liệu: {e}"
+            ));
+        }
         if wipe {
             self.emit("data-wiped", json!({}));
         }
@@ -771,17 +795,26 @@ impl AppCore {
     }
 }
 
+fn cleanup_result(name: &str, result: std::io::Result<()>) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{name}: {e}")),
+    }
+}
+
+fn remove_dir_or_absent(dir: &Path) -> bool {
+    std::fs::remove_dir_all(dir).is_ok() || matches!(dir.try_exists(), Ok(false))
+}
+
 /// Xoá thư mục tài khoản an toàn trên Windows NTFS:
 /// thử xoá trực tiếp tối đa 4 nhịp (cách 80ms) để vượt qua khoá tạm của Windows Defender;
 /// nếu vẫn vướng handle, đổi tên sang `accounts/.trash-<ts>` rồi dọn ở nền / lần khởi động sau
 /// để người dùng thoát ngay trong `< 300ms`.
-pub(crate) fn remove_dir_windows_safe(dir: &Path, accounts_root: &Path) {
-    if !dir.exists() {
-        return;
-    }
+pub(crate) fn remove_dir_windows_safe(dir: &Path, accounts_root: &Path) -> Result<(), String> {
     for attempt in 0..4 {
-        if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
-            return;
+        if remove_dir_or_absent(dir) {
+            return Ok(());
         }
         if attempt < 3 {
             std::thread::sleep(std::time::Duration::from_millis(80));
@@ -796,16 +829,24 @@ pub(crate) fn remove_dir_windows_safe(dir: &Path, accounts_root: &Path) {
         .and_then(|s| s.to_str())
         .unwrap_or("acct");
     let trash_dir = accounts_root.join(format!(".trash-{stem}-{ts}"));
-    if std::fs::rename(dir, &trash_dir).is_ok() {
-        std::thread::spawn(move || {
-            for _ in 0..10 {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                if std::fs::remove_dir_all(&trash_dir).is_ok() || !trash_dir.exists() {
-                    break;
-                }
-            }
-        });
+    if let Err(e) = std::fs::rename(dir, &trash_dir) {
+        if matches!(dir.try_exists(), Ok(false)) {
+            return Ok(());
+        }
+        return Err(format!("không thể xoá hoặc đổi tên thư mục tài khoản: {e}"));
     }
+    if remove_dir_or_absent(&trash_dir) {
+        return Ok(());
+    }
+    std::thread::spawn(move || {
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if remove_dir_or_absent(&trash_dir) {
+                break;
+            }
+        }
+    });
+    Err("thư mục tài khoản đang chờ xoá. Ứng dụng sẽ thử lại ở nền và khi mở lại.".into())
 }
 
 /// Dọn mọi thư mục `accounts/.trash-*` còn sót lại từ lượt đăng xuất xoá DB trước (chạy nền lúc khởi động).
@@ -825,6 +866,62 @@ pub fn cleanup_trashed_account_dirs(data_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn legacy_session_warns_until_encrypted_copy_is_committed() {
+        let dir = test_dir("legacy-session");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let legacy = SessionFile {
+            uid: "1000000001".into(),
+            secret_key: Some("test-key".into()),
+            cookies: "test=cookie".into(),
+            ..Default::default()
+        };
+        write_session(&dir, &legacy).unwrap();
+        let original = std::fs::read(session_path(&dir)).unwrap();
+        let credentials = (legacy.secret_key.unwrap(), legacy.cookies);
+        let key = [7; 32];
+        let tmp = dir.join("session.json.tmp");
+        // Chặn ghi tệp tạm ngay cả khi đã lấy được khoá.
+        std::fs::create_dir(&tmp).unwrap();
+        for master_key in [None, Some(&key)] {
+            let mut sess = read_session(&dir).unwrap();
+            let restored = restore_legacy_secrets(&dir, &mut sess, master_key, &tx);
+            assert_eq!(restored.unwrap(), credentials);
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                ("legacy-session-unencrypted".into(), Value::Null)
+            );
+            assert_eq!(std::fs::read(session_path(&dir)).unwrap(), original);
+        }
+
+        std::fs::remove_dir(tmp).unwrap();
+        let mut sess = read_session(&dir).unwrap();
+        let restored = restore_legacy_secrets(&dir, &mut sess, Some(&key), &tx);
+        assert_eq!(restored.unwrap(), credentials);
+        assert!(rx.try_recv().is_err());
+        let saved = read_session(&dir).unwrap();
+        assert!(saved.secret_key.is_none() && saved.cookies.is_empty());
+        let enc = saved.encrypted_secrets.unwrap();
+        assert_eq!(
+            crate::vault::decrypt_session_secrets(&key, &saved.uid, &enc).unwrap(),
+            credentials
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn session_path_is_inside_data_dir() {
@@ -916,7 +1013,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let core = AppCore::new(dir.clone(), tx).expect("AppCore::new");
 
         let uid_a = "1000000001";
@@ -956,6 +1053,7 @@ mod tests {
 
         let gen_before = core.current_session_gen();
         core.logout(true).await.expect("logout(wipe=true)");
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|(event, _)| event == "data-wiped"));
 
         assert!(core.current_session_gen() > gen_before);
         assert!(
@@ -969,6 +1067,57 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn incomplete_wipe_logs_out_without_reporting_data_wiped() {
+        let dir = test_dir("incomplete-wipe");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).unwrap();
+        let uid = "1000000001";
+        core.db.switch_account(&dir, uid).unwrap();
+        AppCore::lock(&core.ctx).unwrap().uid = Some(uid.into());
+        write_session(
+            &dir,
+            &SessionFile {
+                uid: uid.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // remove_file phải báo lỗi khi gặp thư mục, kể cả khi test có quyền root.
+        std::fs::create_dir(dir.join("sync.log")).unwrap();
+        std::fs::create_dir(dir.join("paste")).unwrap();
+        let error = core.logout(true).await.unwrap_err();
+        assert!(error.contains("sync.log"));
+        assert!(core.current_uid().is_none());
+        assert!(!session_path(&dir).exists());
+        assert!(!dir.join("paste").exists());
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|(event, _)| event)
+            .collect();
+        assert!(events.iter().any(|e| e == "logged-out"));
+        assert!(!events.iter().any(|e| e == "data-wiped"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_account_directory_does_not_report_wipe_success() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = test_dir("locked-account");
+        let account = root.join("1000000001");
+        std::fs::create_dir(&account).unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(account.join("locked.db"))
+            .unwrap();
+        assert!(remove_dir_windows_safe(&account, &root).is_err());
+        drop(locked);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

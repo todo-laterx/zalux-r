@@ -484,7 +484,11 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             });
         }
         "group-call-ended" => handle_group_call_ended(store, payload, cx),
-        "data-wiped" | "logged-out" => reset_session(store.clone(), cx),
+        "data-wiped" => reset_session(store.clone(), cx),
+        "logged-out" => {
+            reset_session(store.clone(), cx);
+            crate::app::social_actions::start_qr(store.clone(), cx);
+        }
         "sync-progress" => handle_sync_progress(store, payload, cx),
         "sync-postprocess-done" => handle_post_sync_or_reconnect(store, false, cx),
         "ws-reconnected" | "ws_reconnected" => handle_post_sync_or_reconnect(store, true, cx),
@@ -512,6 +516,15 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             chat_actions::load_threads(store.clone(), cx);
         }
         "system-event" => handle_system_event(store, payload, cx),
+        "legacy-session-unencrypted" => store.update(cx, |s, cx| {
+            let msg = i18n::t(
+                s.lang(),
+                "Thông tin đăng nhập trong session.json cũ vẫn chưa được mã hoá. Hãy kiểm tra OS Keyring và quyền ghi tệp rồi mở lại ứng dụng.",
+                "Sign-in data in the old session.json is still unencrypted. Check the OS keyring and file permissions, then restart the app.",
+            );
+            s.keyring_warning = Some(msg.into());
+            s.show_toast(msg, true, cx);
+        }),
         "keyring-warning" => {
             let reason = payload
                 .get("reason")

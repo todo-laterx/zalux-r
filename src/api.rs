@@ -4463,6 +4463,7 @@ pub fn is_groupable_photo(m: &Message) -> bool {
         || m.sticker.is_some()
         || m.rich.is_some()
         || m.hidden
+        || is_e2ee_message(m)
     {
         return false;
     }
@@ -7811,7 +7812,50 @@ pub fn format_msg_preview(is_group: bool, m: &Message) -> String {
     }
 }
 
+/// Nhận diện chuỗi Base64 chuẩn (RFC 4648) chứa gói mã hoá đầu cuối Zalo (Signal Protocol v3):
+/// - Double Ratchet (`0x0a 0x21`): header `[0x00..=0x03, 0x33, 0x0A, 0x21]` (ratchet key 33 byte), tối thiểu 48 byte giải mã.
+/// - PreKeySignalMessage (`0x08`): header `[0x00..=0x03, 0x33, 0x08, ..]`, tối thiểu 64 byte giải mã.
+pub fn is_e2ee_ciphertext(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() < 64 || !trimmed.len().is_multiple_of(4) {
+        return false;
+    }
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(trimmed) else {
+        return false;
+    };
+    if decoded.len() < 48 {
+        return false;
+    }
+    let b0 = decoded[0];
+    let b1 = decoded[1];
+    let b2 = decoded[2];
+    let b3 = decoded[3];
+    b0 <= 0x03
+        && b1 == 0x33
+        && ((b2 == 0x0a && b3 == 0x21) || (b2 == 0x08 && decoded.len() >= 64))
+}
+
+/// Kiểm tra tin nhắn có chứa payload mã hoá đầu cuối (E2EE) chưa giải mã được hay không
+/// (áp dụng cho cả tin chữ lẫn tệp/ảnh E2EE).
+pub fn is_e2ee_message(m: &Message) -> bool {
+    if is_e2ee_ciphertext(&m.text) {
+        return true;
+    }
+    if let Some(att) = m.attachment.as_ref() {
+        if is_e2ee_ciphertext(&att.title)
+            || is_e2ee_ciphertext(&att.url)
+            || is_e2ee_ciphertext(&att.href)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn preview_text(m: &Message) -> String {
+    if is_e2ee_message(m) {
+        return "[Tin nhắn mã hoá đầu cuối]".to_string();
+    }
     let t_clean = m.text.trim();
     let label: String = match m.kind.as_str() {
         "chat.undo" => "Tin nhắn đã được thu hồi".to_string(),
@@ -9555,5 +9599,66 @@ mod tests {
                 assert_eq!(att.url, att.href);
             }
         }
+    }
+
+    #[test]
+    fn e2ee_ciphertext_detector_matches_signal_v3_and_ignores_plain_text() {
+        let sample1 = "AjMKIQU6V7Bn9KiJc0TtI53Z5R1+8EhwcXIU+g5XvrXrDDYZJRAFGAAiEJqjzK/O4ebJ0pabQ0iUyCx8ecil/NacYw==";
+        let sample2 = "ATMKIQUIDDCO1PXTVuRvcifS6x5OHmnnHcjZN/lR5hh4eWPIExACGAAiIPJq0W17ANeC9LPfht8Mq8T/ZTkMuqVBN0bik/rAZjlG448Sr7Yc4fk=";
+        assert!(is_e2ee_ciphertext(sample1));
+        assert!(is_e2ee_ciphertext(sample2));
+        assert!(!is_e2ee_ciphertext("thấy khách than quá kk"));
+        assert!(!is_e2ee_ciphertext("https://example.com/some/very/long/path/without/spaces"));
+        assert!(!is_e2ee_ciphertext("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+
+        // Base64 có dấu '=' nằm giữa chuỗi phải bị từ chối.
+        let bad_pad = "AjMKIQU6V7Bn9KiJc0TtI53Z5R1+8Ehw=XIU+g5XvrXrDDYZJRAFGAAiEJqjzK/O4ebJ0pabQ0iUyCx8ecil/NacYw==";
+        assert!(!is_e2ee_ciphertext(bad_pad));
+
+        // Nhánh PreKeySignalMessage (0x08): >= 64 byte hợp lệ, < 64 byte bị từ chối.
+        let mut prekey_ok = vec![0u8; 72];
+        prekey_ok[0] = 0x01;
+        prekey_ok[1] = 0x33;
+        prekey_ok[2] = 0x08;
+        let prekey_ok_b64 = base64::engine::general_purpose::STANDARD.encode(&prekey_ok);
+        assert!(is_e2ee_ciphertext(&prekey_ok_b64));
+
+        let mut prekey_short = vec![0u8; 52];
+        prekey_short[0] = 0x01;
+        prekey_short[1] = 0x33;
+        prekey_short[2] = 0x08;
+        let prekey_short_b64 = base64::engine::general_purpose::STANDARD.encode(&prekey_short);
+        assert!(!is_e2ee_ciphertext(&prekey_short_b64));
+
+        let m = Message {
+            text: sample2.to_string(),
+            ..Default::default()
+        };
+        assert!(is_e2ee_message(&m));
+        assert_eq!(preview_text(&m), "[Tin nhắn mã hoá đầu cuối]");
+
+        let m_file = Message {
+            kind: "share.file".to_string(),
+            attachment: Some(Attachment {
+                kind: "file".to_string(),
+                title: sample1.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(is_e2ee_message(&m_file));
+        assert_eq!(preview_text(&m_file), "[Tin nhắn mã hoá đầu cuối]");
+
+        // Ảnh E2EE không được gom vào album với ảnh khác.
+        let m_e2ee_photo = Message {
+            kind: "chat.photo".to_string(),
+            attachment: Some(Attachment {
+                kind: "image".to_string(),
+                url: sample1.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!is_groupable_photo(&m_e2ee_photo));
     }
 }

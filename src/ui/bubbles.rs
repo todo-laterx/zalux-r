@@ -259,6 +259,16 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
             }
         }
     }
+    if api::is_e2ee_ciphertext(&msg) {
+        msg = tr(
+            "Tin nhắn được mã hoá đầu cuối",
+            "End-to-end encrypted message",
+        )
+        .to_string();
+    }
+    if api::is_e2ee_ciphertext(&thumb) {
+        thumb.clear();
+    }
     if is_zalo_internal_media_url(&msg) {
         let raw_u = msg.clone();
         if thumb.is_empty() && !raw_u.to_ascii_lowercase().contains("dlfl.vn") && !raw_u.to_ascii_lowercase().contains("file-stal") && !raw_u.to_ascii_lowercase().ends_with(".mp4") {
@@ -313,6 +323,16 @@ pub fn quote_of(m: &api::Message) -> Option<QuoteInfo> {
             msg.clear();
         }
         let mut media_url_fallback: Option<String> = None;
+        if api::is_e2ee_ciphertext(&msg) {
+            msg = tr(
+                "Tin nhắn được mã hoá đầu cuối",
+                "End-to-end encrypted message",
+            )
+            .to_string();
+        }
+        if api::is_e2ee_ciphertext(&thumb) {
+            thumb.clear();
+        }
         if is_zalo_internal_media_url(&msg) {
             let raw_u = std::mem::take(&mut msg);
             if thumb.is_empty()
@@ -1664,8 +1684,10 @@ pub fn render_message_row(
                 }
             }
 
+            let is_e2ee = !is_recalled && api::is_e2ee_message(&msg);
             let is_sticker_row = !is_recalled
                 && !is_masked_hidden
+                && !is_e2ee
                 && (msg.sticker.is_some()
                     || msg
                         .attachment
@@ -1674,7 +1696,7 @@ pub fn render_message_row(
                         .is_some());
 
             // Thẻ Bình chọn nhóm (`poll_of`) — căn giữa toàn khung chat.
-            if !is_recalled && !is_masked_hidden && !is_sticker_row {
+            if !is_recalled && !is_masked_hidden && !is_e2ee && !is_sticker_row {
                 if let Some(poll) = poll_of(&msg) {
                     return div()
                         .w_full()
@@ -1712,16 +1734,19 @@ pub fn render_message_row(
 
             let is_poll = false;
             let is_rich_card = !is_recalled
+                && !is_e2ee
                 && !is_sticker_row
                 && !is_poll
                 && msg.rich.as_ref().is_some_and(|r| r.renderable());
             let is_photo_album = !is_recalled
+                && !is_e2ee
                 && !is_sticker_row
                 && !is_poll
                 && !is_rich_card
                 && run.len() > 1
                 && msg.sticker.is_none();
             let is_single_media = !is_recalled
+                && !is_e2ee
                 && !is_sticker_row
                 && !is_poll
                 && !is_rich_card
@@ -1774,6 +1799,22 @@ pub fn render_message_row(
                         lang,
                         "Tin nhắn đã ẩn · Bấm để xem",
                         "Hidden message · Click to view",
+                    ))
+                    .into_any_element()
+            } else if is_e2ee {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .py(px(2.0))
+                    .text_size(px((font_px - 1.0).max(12.0)))
+                    .italic()
+                    .text_color(pal.muted)
+                    .child(icon(IconKind::Lock, 13.5, pal.muted))
+                    .child(t(
+                        lang,
+                        "Tin nhắn được mã hoá đầu cuối · Xem trên điện thoại",
+                        "End-to-end encrypted message · View on phone",
                     ))
                     .into_any_element()
             } else {
@@ -1847,7 +1888,8 @@ pub fn render_message_row(
 
             // Nền bong bóng (tin đến `pal.surface2`, tin đi `pal.mine`,
             // và nền gradient nổi bật cho tin Kiểu chữ `decorInfo`).
-            let decor_cls = if !is_recalled && !is_sticker_row && !is_poll && !is_media_only {
+            let decor_cls =
+                if !is_recalled && !is_e2ee && !is_sticker_row && !is_poll && !is_media_only {
                 decor_class_of(&msg.raw)
             } else {
                 None
@@ -7492,6 +7534,34 @@ mod tests {
             "external web URL must not be placed in quote thumb: {}",
             q.thumb
         );
+    }
+
+    #[test]
+    fn quote_of_masks_e2ee_ciphertext() {
+        let ct = "ATMKIQUIDDCO1PXTVuRvcifS6x5OHmnnHcjZN/lR5hh4eWPIExACGAAiIPJq0W17ANeC9LPfht8Mq8T/ZTkMuqVBN0bik/rAZjlG448Sr7Yc4fk=";
+        let m = api::Message {
+            quote: Some(api::QuoteMeta {
+                owner: "Bob".into(),
+                msg: ct.into(),
+                thumb: ct.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let q = quote_of(&m).expect("quote");
+        assert!(!q.msg.contains("ATMKIQ"), "E2EE ciphertext must be masked in quote_of: {}", q.msg);
+        assert!(q.thumb.is_empty(), "E2EE ciphertext must not leak in quote thumb");
+
+        let raw_v = serde_json::json!({
+            "quote": {
+                "owner": "Bob",
+                "msg": ct,
+                "thumb": ct
+            }
+        });
+        let q2 = parse_quote(&raw_v).expect("parse_quote");
+        assert!(!q2.msg.contains("ATMKIQ"), "E2EE ciphertext must be masked in parse_quote: {}", q2.msg);
+        assert!(q2.thumb.is_empty());
     }
 
     #[test]

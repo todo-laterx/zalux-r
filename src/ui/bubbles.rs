@@ -4838,6 +4838,8 @@ fn render_contact_bubble(
         if has_uid {
             let st_chat = store.clone();
             let target = uid;
+            let hint_name = (!att.title.trim().is_empty()).then(|| att.title.trim().to_string());
+            let hint_avatar = (!att.thumb.trim().is_empty()).then(|| att.thumb.trim().to_string());
             acts = acts.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!("vc-msg-{seed:x}"))))
@@ -4857,7 +4859,13 @@ fn render_contact_bubble(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        chat_actions::open_direct_chat(st_chat.clone(), target.clone(), cx);
+                        chat_actions::open_direct_chat_with_hint(
+                            st_chat.clone(),
+                            target.clone(),
+                            hint_name.clone(),
+                            hint_avatar.clone(),
+                            cx,
+                        );
                     })
                     .child(icon(IconKind::Chat, 12.0, pal.accent_ink))
                     .child(t(lang, "Nhắn tin", "Message")),

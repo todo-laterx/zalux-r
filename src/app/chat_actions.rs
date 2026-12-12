@@ -505,17 +505,44 @@ pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
 /// Tạo bản ghi hội thoại tạm thời trong `s.threads` khi mở chat 1-1 với người chưa từng nhắn tin
 /// (ví dụ thành viên lạ trong nhóm) để tiêu đề/avatar hiển thị đúng ngay và không bị mất khi
 /// `load_threads_async` làm mới danh sách từ server.
-fn ensure_direct_thread_placeholder(s: &mut AppStore, tid: &str) {
-    if tid.is_empty() || s.threads.iter().any(|t| t.id == tid) {
+fn ensure_direct_thread_placeholder(
+    s: &mut AppStore,
+    tid: &str,
+    hint_name: Option<&str>,
+    hint_avatar: Option<&str>,
+) {
+    if tid.is_empty() {
         return;
     }
-    let mut name = String::new();
-    let mut avatar = String::new();
+    let clean_hint_name = hint_name.map(str::trim).filter(|v| !v.is_empty());
+    let clean_hint_avatar = hint_avatar.map(str::trim).filter(|v| !v.is_empty());
+
+    if let Some(existing) = s.threads.iter_mut().find(|t| t.id == tid) {
+        if let Some(hn) = clean_hint_name {
+            if existing.name.trim().is_empty() || existing.name.trim() == tid {
+                existing.name = hn.to_string();
+            }
+        }
+        if let Some(ha) = clean_hint_avatar {
+            if existing.avatar.trim().is_empty() {
+                existing.avatar = ha.to_string();
+            }
+        }
+        return;
+    }
+    let mut name = clean_hint_name.unwrap_or("").to_string();
+    let mut avatar = clean_hint_avatar.unwrap_or("").to_string();
     let is_friend = s.friends.iter().any(|f| f.uid == tid);
 
-    if let Some(pc) = s.person_card.as_ref().filter(|p| p.uid == tid) {
-        name = pc.name.clone();
-        avatar = pc.avatar.clone();
+    if name.trim().is_empty() || avatar.trim().is_empty() {
+        if let Some(pc) = s.person_card.as_ref().filter(|p| p.uid == tid) {
+            if name.trim().is_empty() {
+                name = pc.name.clone();
+            }
+            if avatar.trim().is_empty() {
+                avatar = pc.avatar.clone();
+            }
+        }
     }
     if name.trim().is_empty() || avatar.trim().is_empty() {
         if let Some(f) = s.friends.iter().find(|f| f.uid == tid) {
@@ -592,16 +619,84 @@ fn reconcile_active_after_threads_refresh(
 
 /// Mở khung chat với 1 thread/uid (từ Danh bạ, Hồ sơ bạn bè, thành viên nhóm, hoặc sau khi tạo nhóm).
 pub fn open_direct_chat(store: Entity<AppStore>, tid: String, cx: &mut App) {
+    open_direct_chat_with_hint(store, tid, None, None, cx);
+}
+
+/// Mở khung chat với 1 thread/uid kèm gợi ý `hint_name` / `hint_avatar` (vd từ Danh thiếp Zalo vCard)
+/// để hiển thị đúng tên & avatar ngay lập tức, đồng thời gọi nền `api::user_profile` nếu vẫn thiếu tên/avatar.
+pub fn open_direct_chat_with_hint(
+    store: Entity<AppStore>,
+    tid: String,
+    hint_name: Option<String>,
+    hint_avatar: Option<String>,
+    cx: &mut App,
+) {
     if tid.is_empty() {
         return;
     }
-    store.update(cx, |s, cx| {
-        ensure_direct_thread_placeholder(s, &tid);
+    let (needs_profile_fetch, sess_gen) = store.update(cx, |s, cx| {
+        ensure_direct_thread_placeholder(s, &tid, hint_name.as_deref(), hint_avatar.as_deref());
         s.rail_tab = 0;
         s.person_card = None;
+        let needs_fetch = s
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| {
+                !t.group
+                    && !t.oa
+                    && !t.cloud
+                    && tid.chars().all(|c| c.is_ascii_digit())
+                    && (t.name.trim().is_empty()
+                        || t.name.trim() == tid
+                        || t.avatar.trim().is_empty())
+            })
+            .unwrap_or(false);
         cx.notify();
+        (needs_fetch, s.session_gen)
     });
-    select_thread(store, tid, cx);
+    select_thread(store.clone(), tid.clone(), cx);
+
+    if needs_profile_fetch {
+        let uid_bg = tid.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let res = spawn_bg(async move { api::user_profile(&uid_bg).await }).await;
+            let Ok(Ok(prof)) = res else {
+                return;
+            };
+            let best_name = if !prof.name.trim().is_empty() {
+                prof.name.trim().to_string()
+            } else {
+                prof.zalo_name.trim().to_string()
+            };
+            let best_avatar = prof.avatar.trim().to_string();
+            if best_name.is_empty() && best_avatar.is_empty() {
+                return;
+            }
+            store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
+                if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
+                    let mut changed = false;
+                    if !best_name.is_empty()
+                        && (t.name.trim().is_empty() || t.name.trim() == tid)
+                    {
+                        t.name = best_name;
+                        changed = true;
+                    }
+                    if !best_avatar.is_empty() && t.avatar.trim().is_empty() {
+                        t.avatar = best_avatar;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
 }
 
 /// Tầng 1 tức thì (< 10ms): dựng danh sách hội thoại + mở hội thoại đầu từ SQLite cục bộ.
@@ -6594,5 +6689,42 @@ mod mention_tests {
         );
         assert!(clear);
         assert!(refreshed.is_empty());
+    }
+
+    #[test]
+    fn direct_thread_placeholder_uses_vcard_hint_and_patches_numeric_fallback() {
+        use super::ensure_direct_thread_placeholder;
+        use crate::app::AppStore;
+
+        let mut store = AppStore::new();
+        let uid = "4403159042414271031";
+        ensure_direct_thread_placeholder(
+            &mut store,
+            uid,
+            Some("Tấn Đạt Premium Ai"),
+            Some("https://example.com/dat.jpg"),
+        );
+        let t = store.threads.iter().find(|t| t.id == uid).expect("placeholder");
+        assert_eq!(t.name, "Tấn Đạt Premium Ai");
+        assert_eq!(t.avatar, "https://example.com/dat.jpg");
+        assert!(t.derived);
+
+        // Nếu thread đã tồn tại nhưng chỉ có tên fallback là UID số và chưa có avatar → vẫn patch sạch.
+        store.threads.clear();
+        store.threads.push(crate::api::Thread {
+            id: uid.into(),
+            name: uid.into(),
+            avatar: String::new(),
+            ..Default::default()
+        });
+        ensure_direct_thread_placeholder(
+            &mut store,
+            uid,
+            Some("Tấn Đạt Premium Ai"),
+            Some("https://example.com/dat.jpg"),
+        );
+        let t2 = store.threads.iter().find(|t| t.id == uid).expect("patched");
+        assert_eq!(t2.name, "Tấn Đạt Premium Ai");
+        assert_eq!(t2.avatar, "https://example.com/dat.jpg");
     }
 }

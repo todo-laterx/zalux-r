@@ -1190,6 +1190,7 @@ impl ComposerView {
         store.update(cx, |s, cx| {
             s.composer_fmt.apply_op_to_range(&s.draft, sel, op);
             s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+            s.persist_composer_fmt_prefs();
             cx.notify();
         });
         sync_editor_decorations(store, input, cx);
@@ -1229,6 +1230,7 @@ impl ComposerView {
         store.update(cx, |s, cx| {
             s.composer_fmt.clear_range_or_all(&s.draft, sel);
             s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+            s.persist_composer_fmt_prefs();
             cx.notify();
         });
         sync_editor_decorations(store, input, cx);
@@ -2518,6 +2520,7 @@ impl ComposerView {
                                 s.composer_fmt.clear();
                                 s.rich_styles_json = None;
                                 s.composer_fmt_open = false;
+                                s.persist_composer_fmt_prefs();
                                 cx.notify();
                             });
                             sync_editor_decorations(&this.store, &this.draft_input, cx);
@@ -2525,6 +2528,7 @@ impl ComposerView {
                             this.store.update(cx, |s, cx| {
                                 s.composer_fmt_open = true;
                                 s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+                                s.persist_composer_fmt_prefs();
                                 cx.notify();
                             });
                             sync_editor_decorations(&this.store, &this.draft_input, cx);

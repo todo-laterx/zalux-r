@@ -2891,7 +2891,6 @@ pub fn trigger_reaction_burst(
 }
 
 pub fn react_to(store: Entity<AppStore>, idx: usize, code: &str, cx: &mut App) {
-    let code_owned = code.to_string();
     let prepared = store.update(cx, |s, cx| {
         if !s.logged_in {
             return None;
@@ -2907,11 +2906,8 @@ pub fn react_to(store: Entity<AppStore>, idx: usize, code: &str, cx: &mut App) {
             s.show_toast(msg, true, cx);
             return None;
         }
-        let uid = if !s.my_uid.trim().is_empty() {
-            s.my_uid.clone()
-        } else {
-            s.me.uid.clone()
-        };
+        let uid = s.reaction_uid().to_string();
+        let code_owned = reaction::outgoing_code(&s.messages, idx, &uid, code).to_string();
         let target_id = if !m.id.is_empty() {
             m.id.clone()
         } else {
@@ -2941,10 +2937,10 @@ pub fn react_to(store: Entity<AppStore>, idx: usize, code: &str, cx: &mut App) {
             }
             cx.notify();
         }
-        Some((s.session_gen, tid, m))
+        Some((s.session_gen, tid, m, code_owned))
     });
 
-    let Some((sess_gen, tid, m)) = prepared else {
+    let Some((sess_gen, tid, m, code_owned)) = prepared else {
         return;
     };
     if !code_owned.is_empty() {
@@ -3002,8 +2998,8 @@ pub fn react_to(store: Entity<AppStore>, idx: usize, code: &str, cx: &mut App) {
     .detach();
 }
 
-/// Click trái nút cảm xúc nhanh góc tin nhắn: thả/spam +1 cảm xúc mặc định.
-pub fn spam_quick_reaction(store: Entity<AppStore>, idx: usize, cx: &mut App) {
+/// Bấm lại cảm xúc mặc định để gỡ các cảm xúc của mình trên tin.
+pub fn toggle_quick_reaction(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     let code = {
         let c = store.read(cx).quick_react_code.clone();
         if c.trim().is_empty() {
@@ -3015,7 +3011,7 @@ pub fn spam_quick_reaction(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     react_to(store, idx, &code, cx);
 }
 
-/// Chọn cảm xúc từ popup: vừa thả +1 cảm xúc đó, vừa đặt làm mặc định và lưu bền.
+/// Chọn từ popup để thả hoặc gỡ, đồng thời lưu lựa chọn làm mặc định.
 pub fn pick_reaction(store: Entity<AppStore>, idx: usize, code: &str, cx: &mut App) {
     let trimmed = code.trim();
     if !trimmed.is_empty() {
@@ -3031,7 +3027,7 @@ pub fn pick_reaction(store: Entity<AppStore>, idx: usize, code: &str, cx: &mut A
     react_to(store, idx, code, cx);
 }
 
-/// Chỉ đổi cảm xúc mặc định để click spam nhanh (không thả reaction ngay).
+/// Chỉ đổi cảm xúc mặc định (không thả reaction ngay).
 pub fn set_quick_react_default_only(store: Entity<AppStore>, code: &str, cx: &mut App) {
     let trimmed = code.trim();
     if trimmed.is_empty() {

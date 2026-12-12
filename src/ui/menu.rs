@@ -16,6 +16,8 @@ use gpui::{
     MouseButton, SharedString, Window, div, px,
 };
 
+use gpui_component::tooltip::Tooltip;
+
 use crate::api;
 use crate::app::{
     AppStore, MsgPreviewModalState, ReminderDetailState, SideCtxTarget, SideMediaKind,
@@ -28,7 +30,7 @@ use crate::ui::common::{
 };
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::media as m;
-use crate::ui::reaction::render_reaction_glyph_for_store;
+use crate::ui::reaction::{remove_reactions_hint, render_reaction_glyph_for_store};
 use crate::ui::theme::{Palette, hex, hexa, palette};
 
 pub const MENU_W: f64 = 244.0;
@@ -2241,11 +2243,12 @@ pub fn render_quick_react_bar(
         in_lightbox,
         info_w,
         personal_bar,
-        active_spam,
+        quick_code,
     ) = {
         let s = store.read(cx);
         let idx = s.react_for?;
-        let mine_reacted = crate::reaction::my_reaction(&s.messages, idx, &s.my_uid).is_some();
+        let mine_reacted =
+            crate::reaction::my_reaction(&s.messages, idx, s.reaction_uid()).is_some();
         let is_mine_msg = s.messages.get(idx).map(|m| m.mine).unwrap_or(false);
         let in_lightbox = s.lightbox.is_some();
         let info_w = if s.show_info { 300.0 } else { 0.0 };
@@ -2311,7 +2314,10 @@ pub fn render_quick_react_bar(
     let mut top_row = div().flex().items_center().justify_center().gap(px(4.0));
     for (i, code) in personal_bar.iter().enumerate() {
         let is_def =
-            crate::reaction::norm_icon(code) == crate::reaction::norm_icon(&active_spam);
+            crate::reaction::norm_icon(code) == crate::reaction::norm_icon(&quick_code);
+        let s = store.read(cx);
+        let removes =
+            mine_reacted && crate::reaction::has_icon(&s.messages, idx, s.reaction_uid(), code);
         let c_pick = code.clone();
         let c_def = code.clone();
         let c_rm = code.clone();
@@ -2350,6 +2356,11 @@ pub fn render_quick_react_bar(
                     hexa(0x0b7cff, if pal.is_dark { 0.26 } else { 0.16 })
                 } else {
                     pal.surface3
+                })
+            })
+            .when(removes, |d| {
+                d.tooltip(move |window, cx| {
+                    Tooltip::new(remove_reactions_hint(lang)).build(window, cx)
                 })
             })
             .on_drag(drag_payload, |drag, _, _, cx| {
@@ -2472,6 +2483,9 @@ pub fn render_quick_react_bar(
                 .justify_center()
                 .cursor_pointer()
                 .hover(|s| s.bg(hexa(0xf05d67, 0.24)))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(remove_reactions_hint(lang)).build(window, cx)
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();

@@ -767,6 +767,14 @@ impl AppStore {
         Lang::from_code(&self.shell_settings.lang)
     }
 
+    pub fn reaction_uid(&self) -> &str {
+        if self.my_uid.trim().is_empty() {
+            &self.me.uid
+        } else {
+            &self.my_uid
+        }
+    }
+
     pub fn active_thread(&self) -> Option<&api::Thread> {
         let tid = self.active.as_deref()?;
         self.threads.iter().find(|t| t.id == tid)

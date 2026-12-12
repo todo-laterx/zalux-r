@@ -3,8 +3,8 @@
 //!   `reaction_sprite_pos`) + render glyph sắc nét off-thread qua `common::request_emoji_for_store`
 //!   (fallback Unicode).
 //! - `render_reaction_pills`: pill tổng hợp reaction bấm mở modal chi tiết (`react_detail`) +
-//!   nút thả nhanh góc tin nhắn (click trái spam cảm xúc mặc định, chuột phải mở popup picker `react_for`).
-//! - `render_heart_bursts`: huy hiệu cảm xúc nổi khi người dùng spam reaction trên tin nhắn.
+//!   nút thả nhanh góc tin nhắn (click trái thả/gỡ, chuột phải mở popup picker `react_for`).
+//! - `render_heart_bursts`: huy hiệu cảm xúc nổi khi người dùng thả cảm xúc trên tin nhắn.
 //! - `picker_placement`: hàm tính vị trí neo popover thuần (có unit test).
 
 use std::collections::HashMap;
@@ -17,12 +17,22 @@ use gpui::{
     MouseButton, ObjectFit, SharedString, div, img, px,
 };
 
+use gpui_component::tooltip::Tooltip;
+
 use crate::api;
 use crate::app::{AppStore, chat_actions, media_cache};
 use crate::reaction::{
-    can_send_reaction, my_reaction, norm_icon, reaction_preview, reaction_total,
+    can_send_reaction, has_icon, my_reaction, norm_icon, reaction_preview, reaction_total,
 };
 use crate::ui::theme::{Palette, hex};
+
+pub fn remove_reactions_hint(lang: crate::i18n::Lang) -> &'static str {
+    crate::i18n::t(
+        lang,
+        "Gỡ tất cả cảm xúc của tôi trên tin này",
+        "Remove all my reactions from this message",
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Hằng số thời lượng & kích thước popover reaction
@@ -213,7 +223,7 @@ pub fn picker_placement(anchor: (f64, f64, f64, f64), vw: f64, vh: f64, mine: bo
 // ---------------------------------------------------------------------------
 
 /// Dựng hàng pill cảm xúc tổng hợp (click mở `react_detail`, có hiệu ứng pop 220ms) kèm nút
-/// thả nhanh góc dưới-phải bong bóng (click trái spam cảm xúc mặc định, chuột phải mở picker `react_for`).
+/// thả nhanh góc dưới-phải bong bóng (click trái thả/gỡ, chuột phải mở picker `react_for`).
 /// Khi tin nhắn chưa có reaction (`total == 0`), chỉ hiển thị nút thả nhanh khi `is_hovered == true`
 /// để `bubbles.rs` có thể bọc `gpui::deferred` vẽ đè sắc nét lên trên bong bóng phía dưới.
 pub fn render_reaction_pills(
@@ -230,15 +240,17 @@ pub fn render_reaction_pills(
         return None;
     }
 
-    let (quick_code, has_my_react) = {
+    let (quick_code, has_my_react, removes, lang) = {
         let s = store.read(cx);
         let qc = if s.quick_react_code.trim().is_empty() {
             "/-heart".to_string()
         } else {
             s.quick_react_code.clone()
         };
-        let mine_rx = my_reaction(&s.messages, msg_idx, &s.my_uid).is_some();
-        (qc, mine_rx)
+        let uid = s.reaction_uid();
+        let mine_rx = my_reaction(&s.messages, msg_idx, uid).is_some();
+        let removes = mine_rx && has_icon(&s.messages, msg_idx, uid, &qc);
+        (qc, mine_rx, removes, s.lang())
     };
 
     let previews = reaction_preview(msg, 3);
@@ -310,7 +322,7 @@ pub fn render_reaction_pills(
         let st_quick = store.clone();
         let st_ctx = store.clone();
         let btn_id = ElementId::Name(SharedString::from(format!("rx-quick-{msg_idx}")));
-        let btn_bg = if has_my_react {
+        let btn_bg = if removes {
             pal.accent_soft
         } else if pal.is_dark {
             pal.surface2
@@ -318,7 +330,7 @@ pub fn render_reaction_pills(
             hex(0xffffff)
         };
         let btn_hover = pal.surface3;
-        let btn_border = if has_my_react {
+        let btn_border = if removes {
             pal.accent2
         } else {
             pal.border_strong
@@ -337,12 +349,17 @@ pub fn render_reaction_pills(
             .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(btn_hover))
+            .when(removes, |d| {
+                d.tooltip(move |window, cx| {
+                    Tooltip::new(remove_reactions_hint(lang)).build(window, cx)
+                })
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                chat_actions::spam_quick_reaction(st_quick.clone(), msg_idx, cx);
+                chat_actions::toggle_quick_reaction(st_quick.clone(), msg_idx, cx);
             })
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();

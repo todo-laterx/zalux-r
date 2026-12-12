@@ -233,6 +233,15 @@ pub fn has_icon(messages: &[Message], msg_index: usize, uid: &str, icon: &str) -
     })
 }
 
+/// Chỉ đổi mã khi người dùng bấm lại. Event nhận từ server vẫn được cộng dồn.
+pub fn outgoing_code<'a>(messages: &[Message], idx: usize, uid: &str, code: &'a str) -> &'a str {
+    if has_icon(messages, idx, uid, code) {
+        ""
+    } else {
+        code
+    }
+}
+
 /// Nút like nhanh: `true` = uid **đã thả tim** trên tin `msg_index` → gửi mã
 /// rỗng để gỡ; `false` = chưa → gửi `HEART` (MessageItem.likeQuick của Zalo
 /// Linux). Index ngoài phạm vi hoặc uid rỗng coi như chưa thả.
@@ -542,6 +551,41 @@ mod tests {
     }
 
     // -- self toggle ------------------------------------------------------------
+
+    #[test]
+    fn repeat_click_removes_only_my_reactions_on_that_message() {
+        let mut list = vec![
+            msg(
+                "42",
+                "c42",
+                &[(HEART, &["me", "me", "other"]), (":>", &["me"])],
+            ),
+            msg("43", "c43", &[(HEART, &["me"])]),
+        ];
+        let code = outgoing_code(&list, 0, "me", HEART);
+        assert_eq!(code, "");
+        assert!(apply_reaction_event(
+            &mut list,
+            "t1",
+            "42",
+            code,
+            "me",
+            code.is_empty()
+        ));
+        assert_eq!(my_reaction(&list, 0, "me"), None);
+        assert!(has_icon(&list, 0, "other", HEART));
+        assert!(has_icon(&list, 1, "me", HEART));
+        assert_eq!(outgoing_code(&list, 0, "me", HEART), HEART);
+    }
+
+    #[test]
+    fn quick_reaction_matches_normalized_icon_and_current_user() {
+        let list = vec![msg("42", "c42", &[(":-(( ", &["me"]), (HEART, &["other"])])];
+        assert_eq!(outgoing_code(&list, 0, "me", ":-(("), "");
+        assert_eq!(outgoing_code(&list, 0, "me", HEART), HEART);
+        assert_eq!(outgoing_code(&list, 0, "me", ""), "");
+        assert_eq!(outgoing_code(&list, 0, "other", ":-(( "), ":-(( ");
+    }
 
     #[test]
     fn toggle_heart_huong_tra_ve() {

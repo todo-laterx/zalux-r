@@ -68,7 +68,7 @@ impl SettingsTab {
     fn label(self, lang: Lang) -> &'static str {
         match self {
             Self::General => t(lang, "Chung", "General"),
-            Self::Privacy => t(lang, "Riêng tư", "Privacy"),
+            Self::Privacy => t(lang, "Riêng tư · PIN", "Privacy · PIN"),
             Self::Sound => t(lang, "Âm thanh", "Sound"),
             Self::QuickReply => t(lang, "Phản hồi", "Quick Reply"),
             Self::System => t(lang, "Hệ thống", "System"),

@@ -288,3 +288,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(target_os = "macos")]
+pub mod ocr;

@@ -6441,6 +6441,52 @@ pub fn open_msg_detail(store: Entity<AppStore>, idx: usize, cx: &mut App) {
 }
 
 /// Tải/đọc ảnh gốc từ cache hoặc CDN, xoay theo `rot` (0/90/180/270) nếu cần và ghi vào clipboard.
+#[cfg(target_os = "macos")]
+pub fn copy_image_text(store: Entity<AppStore>, url: String, cx: &mut App) {
+    let session = store.read(cx).session_gen;
+    let lang = store.read(cx).lang();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = spawn_bg(async move {
+            let bytes = api::photo_thumb_bytes(&url, 0).await.ok_or_else(|| {
+                i18n::t(lang, "Không tải được ảnh", "Could not load image").to_string()
+            })?;
+            tokio::task::spawn_blocking(move || crate::system::ocr::recognize(&bytes))
+                .await
+                .map_err(|err| err.to_string())?
+        })
+        .await
+        .unwrap_or_else(|err| Err(err.to_string()));
+        if store.read_with(cx, |s, _| {
+            s.logged_in && s.session_gen == session && s.shell_settings.image_ocr
+        }) {
+            match result {
+                Ok(text) if !text.is_empty() => store.update(cx, |s, cx| {
+                    let copied = copy_to_clipboard(&text);
+                    let message = if copied {
+                        i18n::t(lang, "Đã sao chép chữ", "Text copied")
+                    } else {
+                        i18n::t(lang, "Không sao chép được", "Could not copy text")
+                    };
+                    s.show_toast(message, !copied, cx);
+                }),
+                Ok(_) => store.update(cx, |s, cx| {
+                    s.show_toast(
+                        i18n::t(
+                            lang,
+                            "Không tìm thấy chữ trong ảnh",
+                            "No text found in image",
+                        ),
+                        true,
+                        cx,
+                    )
+                }),
+                Err(err) => store.update(cx, |s, cx| s.show_toast(err, true, cx)),
+            };
+        }
+    })
+    .detach();
+}
+
 pub fn copy_image_url_now(store: Entity<AppStore>, url: String, rot: u32, cx: &mut App) {
     let clean = url.trim().to_string();
     if clean.is_empty() {

@@ -54,6 +54,7 @@ ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
+objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNRequest", "VNRequestHandler", "VNObservation", "VNRecognizeTextRequest"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSError"] }
 objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "LAContext", "block2"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit"] }

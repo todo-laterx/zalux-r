@@ -4828,6 +4828,8 @@ impl SettingsModalView {
         let st_tray = self.store.clone();
 
         // Tầng 2: Khối gộp công tắc Hệ thống (1 khung, kẻ mảnh line_soft)
+        #[cfg(target_os = "macos")]
+        let ocr_store = self.store.clone();
         let system_group = div()
             .w_full()
             .rounded(px(12.0))
@@ -5040,6 +5042,20 @@ impl SettingsModalView {
                     .child(section_title(t(lang, "Hệ thống", "System"), pal)),
             )
             .child(system_group)
+            .children({
+                #[cfg(target_os = "macos")]
+                let row = Some(grouped_toggle_row(
+                    crate::system::window_state::IMAGE_OCR, IconKind::Copy,
+                    t(lang, "Sao chép chữ từ ảnh", "Copy text from images"),
+                    t(lang, "Nhận dạng chữ trên máy từ menu ảnh trong chat", "Recognize text locally from the chat image menu"),
+                    cfg.image_ocr, false, false, pal,
+                    move |value, window, cx| apply_shell_patch(&ocr_store,
+                        json!({ (crate::system::window_state::IMAGE_OCR): value }), Some(window), cx),
+                ));
+                #[cfg(not(target_os = "macos"))]
+                let row: Option<AnyElement> = None;
+                row
+            })
             .child(
                 div()
                     .mt(px(2.0))

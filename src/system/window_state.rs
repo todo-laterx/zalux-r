@@ -88,12 +88,15 @@ pub fn default_quick_replies() -> Vec<String> {
     ]
 }
 
+pub const IMAGE_OCR: &str = "image_ocr";
+
 /// Tuỳ chọn shell + Thiết lập Zalux — file `shell-settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellSettings {
     /// Giao diện: `"dark"` | `"light"` | `"system"`.
     pub theme: String,
+    pub image_ocr: bool,
     /// Ngôn ngữ hiển thị: `"vi"` | `"en"`.
     pub lang: String,
     /// Cỡ chữ tin nhắn: `"sm"` | `"md"` | `"lg"`.
@@ -197,6 +200,7 @@ impl Default for ShellSettings {
     fn default() -> Self {
         Self {
             theme: "dark".into(),
+            image_ocr: false,
             lang: "vi".into(),
             font_size: "md".into(),
             font_family: "system".into(),
@@ -255,7 +259,8 @@ impl ShellSettings {
         };
         for (k, v) in obj {
             match k.as_str() {
-                "send_on_enter"
+                IMAGE_OCR
+                | "send_on_enter"
                 | "notifications"
                 | "notify_hide_preview"
                 | "notify_when_focused"
@@ -275,6 +280,7 @@ impl ShellSettings {
                 | "sidebar_bubble_timer_bar" => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
+                        IMAGE_OCR => out.image_ocr = b,
                         "send_on_enter" => out.send_on_enter = b,
                         "notifications" => out.notifications = b,
                         "notify_hide_preview" => out.notify_hide_preview = b,
@@ -1079,6 +1085,7 @@ mod tests {
             send_on_enter: false,
             notifications: false,
             notify_hide_preview: true,
+            image_ocr: true,
             notify_when_focused: true,
             minimize_to_tray: true,
             start_minimized: true,
@@ -1121,7 +1128,8 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 37);
+        assert_eq!(obj.len(), 38);
+        assert_eq!(v[IMAGE_OCR], true);
         assert_eq!(v["sidebar_bubble_timer_bar"], false);
         assert_eq!(v["primary_color"], "#eab308");
         assert_eq!(v["sidebar_reveal_mode"], "hover");

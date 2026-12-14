@@ -488,6 +488,8 @@ fn close_msg_menu(store: &Entity<AppStore>, cx: &mut App) {
     });
 }
 
+#[cfg(target_os = "macos")]
+const COPY_IMAGE_TEXT: &str = "copy-image-text";
 const PHOTO_LABEL: &str = "ảnh";
 const SAVE_PHOTO_AS: &str = "save-photo-as";
 
@@ -646,6 +648,16 @@ pub fn render_message_menu(
     };
 
     let items = menu_items(&ctx);
+    #[cfg(target_os = "macos")]
+    let items = {
+        let mut items = items;
+        if store.read(cx).shell_settings.image_ocr
+            && ctx.media.as_ref().is_some_and(|media| media.label == PHOTO_LABEL)
+        {
+            items.insert(1, COPY_IMAGE_TEXT);
+        }
+        items
+    };
     let seps = usize::from(items.contains(&"hidemsg")) + usize::from(items.contains(&"delete"));
     let est_h = menu_h(items.len(), seps);
     let (mx, my) = clamp_popover_pos(raw_x + 4.0, raw_y + 4.0, MENU_W, est_h, vp);
@@ -696,6 +708,19 @@ pub fn render_message_menu(
                     pal,
                     Some(Box::new(close_more_hover)),
                     move |_, cx| run_msg_action(&st, idx, "reply", mx as f64, my as f64, cx),
+                ));
+            }
+            #[cfg(target_os = "macos")]
+            COPY_IMAGE_TEXT => {
+                let url = ctx.media.as_ref()?.url.clone();
+                panel = panel.child(ctx_row(
+                    COPY_IMAGE_TEXT, IconKind::Copy,
+                    t(lang, "Sao chép chữ từ ảnh", "Copy text from image"),
+                    false, false, false, pal, Some(Box::new(close_more_hover)),
+                    move |_, cx| {
+                        close_msg_menu(&st, cx);
+                        chat_actions::copy_image_text(st.clone(), url.clone(), cx);
+                    },
                 ));
             }
             "copy" => {

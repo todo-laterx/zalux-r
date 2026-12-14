@@ -2939,12 +2939,20 @@ pub fn plan_upload(path: &Path) -> Result<UploadPlan, String> {
         return Err("file rỗng".into());
     }
     let kind = kind_of(path)?;
-    if size > kind.size_limit() {
+    let limit = kind.size_limit();
+    if size > limit {
+        const BYTES_PER_MB: f64 = 1_000_000.0;
+        const DISPLAY_DECIMALS: usize = 2;
+        const BYTE_DECIMALS: usize = 6;
+        let size_mb = size as f64 / BYTES_PER_MB;
+        let limit_mb = limit as f64 / BYTES_PER_MB;
+        let precision = if format!("{size_mb:.DISPLAY_DECIMALS$}") == format!("{limit_mb:.DISPLAY_DECIMALS$}") {
+            BYTE_DECIMALS
+        } else {
+            DISPLAY_DECIMALS
+        };
         return Err(format!(
-            "file quá lớn ({} byte, giới hạn {} loại {})",
-            size,
-            kind.size_limit(),
-            kind.as_str()
+            "Tệp quá lớn ({size_mb:.precision$} MB). Giới hạn cho loại tệp này là {limit_mb:.precision$} MB."
         ));
     }
     use std::io::Read;
@@ -3881,7 +3889,9 @@ mod tests {
         let f = std::fs::File::create(&big).unwrap();
         f.set_len(MAX_IMAGE_BYTES + 1).unwrap();
         let e = plan_upload(&big).unwrap_err();
-        assert!(e.contains("quá lớn"), "unexpected: {e}");
+        assert_eq!(e, "Tệp quá lớn (10.485761 MB). Giới hạn cho loại tệp này là 10.485760 MB.");
+        f.set_len(15_500_000).unwrap();
+        assert_eq!(plan_upload(&big).unwrap_err(), "Tệp quá lớn (15.50 MB). Giới hạn cho loại tệp này là 10.49 MB.");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

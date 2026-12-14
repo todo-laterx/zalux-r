@@ -88,12 +88,15 @@ pub fn default_quick_replies() -> Vec<String> {
     ]
 }
 
+pub const PIN_STRANGERS: &str = "strangers_pinned";
+
 /// Tuỳ chọn shell + Thiết lập Zalux — file `shell-settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellSettings {
     /// Giao diện: `"dark"` | `"light"` | `"system"`.
     pub theme: String,
+    pub strangers_pinned: bool,
     /// Ngôn ngữ hiển thị: `"vi"` | `"en"`.
     pub lang: String,
     /// Cỡ chữ tin nhắn: `"sm"` | `"md"` | `"lg"`.
@@ -197,6 +200,7 @@ impl Default for ShellSettings {
     fn default() -> Self {
         Self {
             theme: "dark".into(),
+            strangers_pinned: false,
             lang: "vi".into(),
             font_size: "md".into(),
             font_family: "system".into(),
@@ -255,7 +259,8 @@ impl ShellSettings {
         };
         for (k, v) in obj {
             match k.as_str() {
-                "send_on_enter"
+                PIN_STRANGERS
+                | "send_on_enter"
                 | "notifications"
                 | "notify_hide_preview"
                 | "notify_when_focused"
@@ -275,6 +280,7 @@ impl ShellSettings {
                 | "sidebar_bubble_timer_bar" => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
+                        PIN_STRANGERS => out.strangers_pinned = b,
                         "send_on_enter" => out.send_on_enter = b,
                         "notifications" => out.notifications = b,
                         "notify_hide_preview" => out.notify_hide_preview = b,
@@ -1116,12 +1122,14 @@ mod tests {
             sidebar_bubble_ttl_ms: 3000,
             sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
+            strangers_pinned: true,
             sidebar_collapsed: true,
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 37);
+        assert_eq!(obj.len(), 38);
+        assert_eq!(v[PIN_STRANGERS], true);
         assert_eq!(v["sidebar_bubble_timer_bar"], false);
         assert_eq!(v["primary_color"], "#eab308");
         assert_eq!(v["sidebar_reveal_mode"], "hover");

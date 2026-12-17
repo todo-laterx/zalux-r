@@ -22,6 +22,7 @@ pub mod mobile_dock;
 pub mod modals;
 pub mod picker;
 pub mod profile;
+pub mod proxy_panel;
 pub mod rail;
 pub mod reaction;
 pub mod rich;
@@ -83,6 +84,7 @@ pub struct RootShell {
     mobile_dock: Entity<mobile_dock::MobileDockView>,
     mobile_view: u8,
     mobile_view_gen: u64,
+    login_proxy: Entity<proxy_panel::ProxyPanelView>,
     pending_geom: Option<system::WindowGeom>,
     geom_save_seq: u64,
     last_title_unread: i64,
@@ -162,6 +164,8 @@ impl RootShell {
         let lightbox = cx.new(|cx| lightbox::LightboxView::new(store.clone(), cx));
         let modals = cx.new(|cx| modals::GlobalModalsView::new(store.clone(), window, cx));
         let mobile_dock = cx.new(|cx| mobile_dock::MobileDockView::new(store.clone(), cx));
+        let login_proxy =
+            cx.new(|cx| proxy_panel::ProxyPanelView::new(store.clone(), true, window, cx));
 
         crate::app::wallpaper::sync(&store, cx);
         let mut subs = Vec::new();
@@ -309,6 +313,7 @@ impl RootShell {
             mobile_dock,
             mobile_view: 0,
             mobile_view_gen: 0,
+            login_proxy,
             pending_geom: None,
             geom_save_seq: 0,
             last_title_unread: -1,
@@ -1526,6 +1531,7 @@ impl Render for RootShell {
                         .w_full()
                         .child(login::render_login(&self.store, window, cx)),
                 )
+                .child(self.login_proxy.clone())
                 .when(!toast.is_empty(), |d| {
                     d.child(common::toast_banner(&toast, toast_error, pal))
                 });

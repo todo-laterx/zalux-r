@@ -814,6 +814,7 @@ pub struct SettingsModalView {
     account_seen_loaded_gen: u64,
     last_lang: Lang,
     body_scroll: ScrollHandle,
+    proxy_view: Entity<crate::ui::proxy_panel::ProxyPanelView>,
     _subs: Vec<Subscription>,
 }
 
@@ -842,6 +843,10 @@ impl SettingsModalView {
             ))
         });
         let primary_hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#0b7cff"));
+
+        let proxy_view = cx.new(|cx| {
+            crate::ui::proxy_panel::ProxyPanelView::new(store.clone(), false, window, cx)
+        });
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |this, store, cx| {
@@ -945,6 +950,7 @@ impl SettingsModalView {
             account_seen_loaded_gen: 0,
             last_lang: lang,
             body_scroll: ScrollHandle::new(),
+            proxy_view,
             _subs: subs,
         }
     }
@@ -6321,7 +6327,11 @@ impl Render for SettingsModalView {
             }
             SettingsTab::Sound => self.render_sound_tab(lang, &cfg, pal, cx),
             SettingsTab::QuickReply => self.render_quick_reply_tab(lang, &cfg, pal, cx),
-            SettingsTab::System => self.render_system_tab(lang, &cfg, &update_state, pal, cx),
+            SettingsTab::System => div()
+                .w_full()
+                .child(self.proxy_view.clone())
+                .child(self.render_system_tab(lang, &cfg, &update_state, pal, cx))
+                .into_any_element(),
         };
 
         let vp_h = logical(window.viewport_size().height);

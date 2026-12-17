@@ -6,6 +6,7 @@ pub mod appicon;
 pub mod auth;
 pub mod dock_badge;
 pub mod notification;
+pub mod proxy_store;
 pub mod single_instance;
 pub mod sound;
 pub mod voice;

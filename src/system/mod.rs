@@ -11,6 +11,8 @@ pub mod sound;
 pub mod voice;
 pub mod tray;
 pub mod updater;
+#[cfg(target_os = "windows")]
+pub(crate) mod window_caption;
 pub mod window_state;
 pub mod zalo_emoji_font;
 

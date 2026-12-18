@@ -94,6 +94,8 @@ pub struct RootShell {
     prev_person_open: bool,
     prev_group_open: bool,
     last_theme: String,
+    #[cfg(target_os = "windows")]
+    last_caption_theme: (String, bool),
     last_primary: String,
     raw_nav_hovered: bool,
     nav_hovered: bool,
@@ -167,6 +169,16 @@ impl RootShell {
         let mut subs = Vec::new();
         subs.push(cx.observe_in(&store, window, |this, _, window, cx| {
             crate::app::wallpaper::sync(&this.store, cx);
+            #[cfg(target_os = "windows")]
+            {
+                let settings = &this.store.read(cx).shell_settings;
+                if this.last_caption_theme.0 != settings.theme
+                    || this.last_caption_theme.1 != settings.oled_dark
+                {
+                    this.last_caption_theme = (settings.theme.clone(), settings.oled_dark);
+                    sync_native_titlebar(window, &settings.theme);
+                }
+            }
             let unread = this.store.read(cx).unread_total();
             if unread != this.last_title_unread {
                 this.last_title_unread = unread;
@@ -221,6 +233,11 @@ impl RootShell {
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             system::SystemManager::set_window_focused(active);
+            #[cfg(target_os = "windows")]
+            if active {
+                // Recheck contrast settings when coming back from Windows Settings.
+                sync_native_titlebar(window, &this.store.read(cx).shell_settings.theme);
+            }
             if !active {
                 this.cancel_droplet_drag(cx);
             } else if this.store.read(cx).logged_in {
@@ -265,6 +282,8 @@ impl RootShell {
         subs.push(cx.observe_window_appearance(window, |this, window, cx| {
             let changed = theme::sync_window_appearance(window.appearance());
             let cur_theme = this.store.read(cx).shell_settings.theme.clone();
+            #[cfg(target_os = "windows")]
+            sync_native_titlebar(window, &cur_theme);
             if changed && cur_theme.eq_ignore_ascii_case("system") {
                 theme::sync_gpui_component_theme(&cur_theme, Some(window), cx);
                 cx.notify();
@@ -284,6 +303,11 @@ impl RootShell {
         theme::set_primary_color(&initial_primary);
         theme::sync_window_appearance(window.appearance());
         theme::sync_gpui_component_theme(&initial_theme, Some(window), cx);
+        #[cfg(target_os = "windows")]
+        let last_caption_theme = {
+            sync_native_titlebar(window, &initial_theme);
+            (initial_theme.clone(), store.read(cx).shell_settings.oled_dark)
+        };
 
         Self {
             store,
@@ -319,6 +343,8 @@ impl RootShell {
             local_info_anim_gen: 0,
             prev_person_open: false,
             prev_group_open: false,
+            #[cfg(target_os = "windows")]
+            last_caption_theme,
             last_theme: initial_theme,
             last_primary: initial_primary,
             raw_nav_hovered: false,
@@ -1125,6 +1151,12 @@ fn render_mobile_contacts_tabs(
         );
     }
     row.into_any_element()
+}
+
+#[cfg(target_os = "windows")]
+fn sync_native_titlebar(window: &Window, theme_name: &str) {
+    let pal = theme::palette(theme_name);
+    system::window_caption::sync(window, pal.bg2.to_rgb(), pal.text.to_rgb());
 }
 
 /// Thanh tiêu đề + vùng kéo đổi kích thước dự phòng (Client-Side Decorations)

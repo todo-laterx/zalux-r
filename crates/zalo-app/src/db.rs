@@ -41,6 +41,8 @@ pub struct ThreadInteractionStat {
 pub(crate) struct ThreadDeleteCutoff {
     row_id: i64,
     preview_ts: i64,
+    preview_mid: String,
+    preview_cid: String,
 }
 
 #[derive(Clone)]
@@ -251,6 +253,24 @@ fn build_fts5_query(query: &str) -> Option<String> {
 }
 
 const MAX_DELETED_TOMBSTONES: usize = 10_000;
+
+// Conversation deletion must match a known message, not a timestamp: two
+// distinct messages can arrive at exactly the same time.
+fn thread_tombstone_keys<'a>(
+    tid: &'a str,
+    mid: Option<&'a str>,
+    cid: Option<&'a str>,
+) -> impl Iterator<Item = String> + 'a {
+    let tid = tid.trim();
+    [
+        ("mid", valid_msg_id(mid)),
+        ("cid", valid_msg_id(cid)),
+    ]
+    .into_iter()
+    .filter_map(move |(kind, id)| {
+        id.map(|id| format!("thread-delete:{}:{tid}:{kind}:{id}", tid.len()))
+    })
+}
 
 fn next_tombstone_clock_us() -> i64 {
     static LAST_US: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -1715,13 +1735,6 @@ impl Db {
             }
         }
 
-        let deleted_snapshot: std::collections::HashSet<String> = self
-            .deleted_ids
-            .lock()
-            .ok()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
         // Chia nhỏ 500 dòng/transaction để mỗi lần giữ Mutex DB chỉ tốn ~1–3ms,
         // giúp UI đọc hội thoại/tin nhắn mượt mà ngay cả khi sync hàng trăm nghìn tin ở nền.
         const SUB_CHUNK: usize = 500;
@@ -1844,10 +1857,7 @@ impl Db {
                     }
                     let clean_mid = valid_msg_id(r.msg_id.as_deref());
                     let clean_cid = valid_msg_id(r.cli_msg_id.as_deref());
-                    let is_tombstoned = !deleted_snapshot.is_empty()
-                        && (clean_mid.is_some_and(|m| deleted_snapshot.contains(m))
-                            || clean_cid.is_some_and(|c| deleted_snapshot.contains(c))
-                            || (r.ts > 0 && deleted_snapshot.contains(&format!("ts:{tid}:{}", r.ts))));
+                    let is_tombstoned = self.is_message_deleted(tid, clean_mid, clean_cid, r.ts);
                     if clean_mid.is_some_and(|m| batch_delete_ids.contains(m))
                         || clean_cid.is_some_and(|c| batch_delete_ids.contains(c))
                         || is_tombstoned
@@ -2078,7 +2088,14 @@ impl Db {
                             rusqlite::params![tid],
                         );
                     }
-                    if c.last_ts > 0 {
+                    if c.last_ts > 0
+                        && !self.is_message_deleted(
+                            tid,
+                            Some(&c.last_msg_id),
+                            Some(&c.last_cli_msg_id),
+                            c.last_ts,
+                        )
+                    {
                         let _ = tx.execute(
                             "UPDATE conversations SET
                                 last_text = CASE WHEN ?2 >= last_ts AND trim(?3) != '' THEN ?3 ELSE last_text END,
@@ -3076,6 +3093,10 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let Ok(conn) = self.lock() else {
             return false;
         };
+        // A conversation deletion may have committed while waiting for the writer.
+        if self.is_message_deleted(thread_id, clean_mid, clean_cid, ts) {
+            return false;
+        }
 
         let maybe_upgrade_sender =
             |conn: &rusqlite::Connection, row_id: i64, new_sender: &str, new_uid: &str| -> bool {
@@ -3634,7 +3655,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 return true;
             }
         }
-        false
+        thread_tombstone_keys(thread_id, msg_id, cli_msg_id).any(|key| dg.contains(&key))
     }
 
     /// Kiểm tra O(1) trên RAM xem tin có đang bị chuyển vào thùng rác hoặc ẩn cục bộ không
@@ -5691,6 +5712,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
             }
         };
         let Ok(conn) = self.lock() else { return };
+        if self.is_message_deleted(id, Some(msg_id), Some(cli_msg_id), ts) {
+            return;
+        }
         let now = now_seconds();
         let _ = conn.execute(
             "INSERT INTO conversations (id, conv_type, last_text, last_msg_type, last_ts, last_msg_id, last_cli_msg_id, updated_at)
@@ -6048,12 +6072,16 @@ fn merge_call_content(old: &str, new: &str) -> String {
         self.with_read(|conn| {
             conn.query_row(
                 "SELECT COALESCE((SELECT MAX(id) FROM messages), 0),
-                        COALESCE((SELECT last_ts FROM conversations WHERE id = ?1), 0)",
+                        COALESCE((SELECT last_ts FROM conversations WHERE id = ?1), 0),
+                        COALESCE((SELECT last_msg_id FROM conversations WHERE id = ?1), ''),
+                        COALESCE((SELECT last_cli_msg_id FROM conversations WHERE id = ?1), '')",
                 [tid],
                 |r| {
                     Ok(ThreadDeleteCutoff {
                         row_id: r.get(0)?,
                         preview_ts: r.get(1)?,
+                        preview_mid: r.get(2)?,
+                        preview_cid: r.get(3)?,
                     })
                 },
             )
@@ -6075,6 +6103,55 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
+        // Retain exact IDs for recent deleted messages and for the old preview, even
+        // when the preview has no corresponding history row. Share the existing
+        // bounded, per-account tombstone store.
+        let mut keys = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT msg_id, cli_msg_id FROM (
+                         SELECT id, msg_id, cli_msg_id FROM messages
+                         WHERE thread_id = ?1 AND id <= ?2
+                           AND (COALESCE(msg_id, '') NOT IN ('', '0') OR
+                                COALESCE(cli_msg_id, '') NOT IN ('', '0'))
+                         ORDER BY id DESC LIMIT ?3
+                     ) ORDER BY id",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![tid, cutoff.row_id, (MAX_DELETED_TOMBSTONES / 2) as i64],
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+                )
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (mid, cid) = row.map_err(|e| e.to_string())?;
+                keys.extend(thread_tombstone_keys(tid, mid.as_deref(), cid.as_deref()));
+            }
+        }
+        keys.extend(thread_tombstone_keys(
+            tid,
+            Some(&cutoff.preview_mid),
+            Some(&cutoff.preview_cid),
+        ));
+        if !keys.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO deleted_tombstones (tomb_key, deleted_at) VALUES (?1, ?2)
+                 ON CONFLICT(tomb_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+            ).map_err(|e| e.to_string())?;
+            for key in &keys {
+                stmt.execute(rusqlite::params![key, next_tombstone_clock_us()])
+                    .map_err(|e| e.to_string())?;
+            }
+            tx.execute(
+                "DELETE FROM deleted_tombstones WHERE tomb_key IN (
+                     SELECT tomb_key FROM deleted_tombstones ORDER BY deleted_at DESC
+                     LIMIT -1 OFFSET ?1
+                 )",
+                [MAX_DELETED_TOMBSTONES as i64],
+            ).map_err(|e| e.to_string())?;
+        }
         tx.execute(
             "DELETE FROM messages WHERE thread_id = ?1 AND id <= ?2",
             rusqlite::params![tid, cutoff.row_id],
@@ -6086,7 +6163,13 @@ fn merge_call_content(old: &str, new: &str) -> String {
             rusqlite::params![tid, cutoff.preview_ts],
         )
         .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
+        tx.commit().map_err(|e| e.to_string())?;
+        if !keys.is_empty() {
+            if let Ok(mut deleted) = self.deleted_ids.lock() {
+                *deleted = load_deleted_ids_from_conn(&conn);
+            }
+        }
+        Ok(())
     }
 
     /// Cờ trạng thái hội thoại (ẩn/tắt thông báo/ghim/số chưa đọc). `None`
@@ -9726,6 +9809,7 @@ mod tests {
             .delete_thread_local("oa1", cutoff, db.current_db_gen())
             .unwrap_err();
         assert!(err.contains("cannot remove preview"));
+        assert!(!db.is_message_deleted("oa1", Some("100"), None, 1000));
         assert_eq!(db.history("oa1", None, None, 10).unwrap().len(), 1);
         assert_eq!(db.conversations()[0].last_msg_id, "100");
     }

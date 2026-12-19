@@ -9339,10 +9339,26 @@ fn ingest_preload_messages_blocking(
         if thread.is_empty() || thread == "0" {
             continue;
         }
+        let msg_type = s("msgType");
+        let ts = s("ts").parse::<i64>().unwrap_or(0);
+        let mid = ["msgId", "globalMsgId", "realMsgId"]
+            .into_iter()
+            .map(s)
+            .find(|id| !id.trim().is_empty() && id.trim() != "0")
+            .unwrap_or_default();
+        let cid = s("cliMsgId");
+        let mid_opt = (!mid.is_empty()).then_some(mid.as_str());
+        let cid_opt = (!cid.is_empty()).then_some(cid.as_str());
+        // Ignore replay before computing unread counts or scheduling catch-up work.
+        if msg_type != "chat.delete"
+            && (core.db.is_message_deleted(&thread, mid_opt, cid_opt, ts)
+                || core.db.is_message_trashed_or_hidden(&thread, mid_opt, cid_opt, ts))
+        {
+            continue;
+        }
         if key_is_group && !discovered_groups.iter().any(|g| g == &thread) {
             discovered_groups.push(thread.clone());
         }
-        let msg_type = s("msgType");
         let mentions_val = extract_mentions_from_msg(m);
         let content = embed_oa_extras_in_content(
             embed_meta_in_content(
@@ -9364,7 +9380,6 @@ fn ingest_preload_messages_blocking(
         if text.trim().is_empty() {
             text = media_label(&msg_type).to_string();
         }
-        let ts = s("ts").parse::<i64>().unwrap_or(0);
         let count = m
             .pointer("/paramsExt/countUnread")
             .and_then(|x| x.as_i64())
@@ -9388,16 +9403,6 @@ fn ingest_preload_messages_blocking(
             }
         }
         if !text.is_empty() && ts > 0 {
-            let mid = {
-                let m1 = s("msgId");
-                if !m1.is_empty() {
-                    m1
-                } else {
-                    let m2 = s("globalMsgId");
-                    if !m2.is_empty() { m2 } else { s("realMsgId") }
-                }
-            };
-            let cid = s("cliMsgId");
             let me = from == me_uid || from == "0";
             if from == "0" && to.is_empty() {
                 continue;
@@ -9439,13 +9444,6 @@ fn ingest_preload_messages_blocking(
                         );
                     }
                 }
-                continue;
-            }
-            let mid_opt = if mid.is_empty() { None } else { Some(mid.as_str()) };
-            let cid_opt = if cid.is_empty() { None } else { Some(cid.as_str()) };
-            if core.db.is_message_deleted(&thread, mid_opt, cid_opt, ts)
-                || core.db.is_message_trashed_or_hidden(&thread, mid_opt, cid_opt, ts)
-            {
                 continue;
             }
             if msg_type == "chat.undo" {
@@ -9577,6 +9575,9 @@ fn ingest_preload_messages_blocking(
                             updated_at = excluded.updated_at",
                     ) {
                         for (tid, label, mtype, ts, mid, cid, _) in &conv_last_ops {
+                            if core.db.is_message_deleted(tid, Some(mid), Some(cid), *ts) {
+                                continue;
+                            }
                             let _ = upd_last.execute(rusqlite::params![
                                 tid.trim(),
                                 label.trim(),
@@ -10652,6 +10653,71 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let core = crate::core::AppCore::new(dir.clone(), tx).expect("AppCore::new");
         (core, dir)
+    }
+
+    #[test]
+    fn thread_delete_drops_stale_preload_after_reopen_without_dropping_new_message() {
+        let (core, dir) = temp_core("delete-preload");
+        let account = "1001";
+        let tid = "2001";
+        let replay = |core: &AppCore, mid: &str, cid: &str, text: &str| {
+            let guard = core.session_guard_for_uid(account.into());
+            ingest_preload_messages_blocking(
+                core,
+                &guard,
+                account,
+                &Default::default(),
+                vec![(
+                    json!({
+                        "uidFrom": tid,
+                        "idTo": account,
+                        "msgId": mid,
+                        "cliMsgId": cid,
+                        "msgType": "webchat",
+                        "content": text,
+                        "ts": 1000,
+                        "paramsExt": {"countUnread": 1},
+                    }),
+                    false,
+                    false,
+                )],
+            )
+            .expect("fixture session is current")
+        };
+        core.db.switch_account(&dir, account).unwrap();
+        assert!(replay(&core, "100", "c100", "old").1.contains_key(tid));
+        let cutoff = core.db.thread_delete_cutoff(tid).unwrap();
+        core.db
+            .delete_thread_local(tid, cutoff, core.db.current_db_gen())
+            .unwrap();
+        drop(core);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).unwrap();
+        core.db.switch_account(&dir, account).unwrap();
+        assert!(!core.db.is_message_deleted("2002", Some("100"), Some("c100"), 1000));
+        let old = replay(&core, "100", "c100", "old");
+        assert!(!old.0.contains(tid) && !old.1.contains_key(tid) && !old.4);
+        assert!(core.db.conversations().iter().all(|c| c.id != tid));
+        assert!(core.db.history(tid, None, None, 10).unwrap().is_empty());
+
+        let fresh = replay(&core, "101", "c101", "new");
+        assert!(fresh.0.contains(tid) && fresh.1.contains_key(tid));
+        let old_again = replay(&core, "100", "c100", "old");
+        assert!(!old_again.0.contains(tid) && !old_again.1.contains_key(tid) && !old_again.4);
+        let history = core.db.history(tid, None, None, 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["msgId"], "101");
+        let conv = core
+            .db
+            .conversations()
+            .into_iter()
+            .find(|c| c.id == tid)
+            .unwrap();
+        assert_eq!(conv.last_msg_id, "101");
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

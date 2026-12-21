@@ -7438,6 +7438,37 @@ fn merge_call_content(old: &str, new: &str) -> String {
         Ok(())
     }
 
+    /// Trong `threads` (`thread_id`, số tin chưa đọc), trả về các hội thoại mà một trong số `unread`
+    /// tin đến gần nhất có `mentions[].uid` là `own_uid` hoặc `"-1"` (@All) — nguồn bền vững để
+    /// khôi phục badge nhắc tên sau khi khởi động lại (không so theo tên hiển thị).
+    pub fn threads_with_unread_mention(&self, threads: &[(String, i64)], own_uid: &str) -> Vec<String> {
+        self.with_read(|conn| {
+            let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT COALESCE(content, '') FROM messages
+                 WHERE thread_id = ?1
+                   AND COALESCE(direction, '') NOT IN ('me', 'out', 'self')
+                   AND COALESCE(msg_type, '') NOT IN ('chat.delete', 'chat.undo')
+                   AND COALESCE(trashed, 0) = 0
+                   AND COALESCE(hidden, 0) = 0
+                 ORDER BY ts DESC LIMIT ?2",
+            ) else {
+                return Vec::new();
+            };
+            threads
+                .iter()
+                .filter(|(tid, unread)| {
+                    *unread > 0
+                        && stmt
+                            .query_map(rusqlite::params![tid, (*unread).min(50)], |r| r.get::<_, String>(0))
+                            .map(|rows| rows.flatten().any(|c| content_mentions_uid(&c, own_uid)))
+                            .unwrap_or(false)
+                })
+                .map(|(tid, _)| tid.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     /// Tổng hợp các sự kiện thực tế từ lịch sử tin nhắn cục bộ để nạp vào màn Thông báo:
     /// - Nhắc hẹn (`chat.ecard` reminder / `create_reminder` / `local_todos`)
     /// - Cuộc gọi nhỡ & cuộc gọi gần đây (`chat.recommended` `recommened.calltime`)
@@ -10471,6 +10502,37 @@ mod tests {
         let m2 = hist2.iter().find(|r| r["msgId"] == "888001").unwrap();
         assert_eq!(m2["msg_type"], "chat.undo");
         assert_eq!(m2["text"], "Tin nhắn đã được thu hồi");
+    }
+
+    #[test]
+    fn threads_with_unread_mention_uses_uid_within_unread_window() {
+        let dir = TempDir::new("unread-mention-restore");
+        let db = Db::open(&dir.0).expect("open db");
+        let tag_me = r#"{"mentions":[{"uid":"999","pos":0,"len":5}]}"#;
+        let tag_other = r#"{"mentions":[{"uid":"888","pos":0,"len":5}]}"#;
+        let tag_all = r#"{"mentions":[{"uid":"-1","pos":0,"len":4}]}"#;
+        // g_me: tag mình rồi 1 tin thường -> unread=2 thấy tag, unread=1 thì tag đã đọc.
+        db.cache_message("g_me", "peer", "An", "@Tuấn ơi", 1000, Some("a1"), None, "webchat", tag_me);
+        db.cache_message("g_me", "peer", "An", "tin thường", 2000, Some("a2"), None, "webchat", "");
+        // g_other: tag người khác trùng tên.
+        db.cache_message("g_other", "peer", "Bình", "@Tuấn ơi", 1000, Some("b1"), None, "webchat", tag_other);
+        // g_all: @All.
+        db.cache_message("g_all", "peer", "Chi", "@All họp", 1000, Some("c1"), None, "webchat", tag_all);
+        // g_mine: tin của chính mình có mentions uid mình -> không tính.
+        db.cache_message("g_mine", "me", "", "@Tuấn", 1000, Some("d1"), None, "webchat", tag_me);
+
+        let q = |items: &[(&str, i64)]| {
+            let v: Vec<(String, i64)> = items.iter().map(|(t, n)| (t.to_string(), *n)).collect();
+            let mut hits = db.threads_with_unread_mention(&v, "999");
+            hits.sort();
+            hits
+        };
+        assert_eq!(
+            q(&[("g_me", 2), ("g_other", 1), ("g_all", 1), ("g_mine", 1)]),
+            vec!["g_all".to_string(), "g_me".to_string()]
+        );
+        assert!(q(&[("g_me", 1)]).is_empty(), "tag nằm ngoài cửa sổ chưa đọc");
+        assert!(q(&[("g_me", 0)]).is_empty());
     }
 
     #[test]

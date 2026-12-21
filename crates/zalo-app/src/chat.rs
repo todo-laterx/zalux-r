@@ -3168,6 +3168,10 @@ impl AppCore {
         self.db.recent_activity_events(my_name, limit)
     }
 
+    pub fn threads_with_unread_mention(&self, threads: &[(String, i64)], own_uid: &str) -> Vec<String> {
+        self.db.threads_with_unread_mention(threads, own_uid)
+    }
+
     /// Danh sách tin đang ghim của hội thoại (1-1 `friendboard/list`,
     /// nhóm `board/pin/list`), chuẩn hoá cho banner đầu khung chat.
     pub async fn get_pinned(&self, thread_id: &str) -> Result<Value, String> {

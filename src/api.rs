@@ -4635,6 +4635,11 @@ pub fn filter_messages_global(
         .collect()
 }
 
+/// Hội thoại có tin chưa đọc nhắc mình theo `mentions[].uid` lưu trong SQLite (blocking).
+pub fn threads_with_unread_mention(threads: &[(String, i64)], own_uid: &str) -> Vec<String> {
+    core().threads_with_unread_mention(threads, own_uid)
+}
+
 pub async fn set_alias(uid: &str, alias: &str) -> Result<(), String> {
     core().set_alias(uid, alias).await.map(|_| ())
 }

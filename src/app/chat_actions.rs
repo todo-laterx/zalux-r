@@ -810,7 +810,7 @@ fn restore_unread_mentions(store: Entity<AppStore>, sess_gen: u64, cx: &mut Asyn
         } else {
             s.my_uid.clone()
         };
-        let targets: Vec<(String, i64)> = s
+        let targets: Vec<(String, i64, i64, i64)> = s
             .threads
             .iter()
             .filter(|t| {
@@ -819,12 +819,12 @@ fn restore_unread_mentions(store: Entity<AppStore>, sess_gen: u64, cx: &mut Asyn
                     && !s.unread_mentions.contains(&t.id)
                     && s.active.as_deref() != Some(t.id.as_str())
             })
-            .map(|t| (t.id.clone(), t.unread))
+            .map(|t| (t.id.clone(), t.unread, t.read_ts, t.last_ts))
             .collect();
         // Chụp thế hệ đọc của từng hội thoại lúc bắt đầu khôi phục.
         let gens: HashMap<String, u64> = targets
             .iter()
-            .map(|(tid, _)| (tid.clone(), s.mention_read_gen.get(tid).copied().unwrap_or(0)))
+            .map(|(tid, ..)| (tid.clone(), s.mention_read_gen.get(tid).copied().unwrap_or(0)))
             .collect();
         (uid, targets, gens)
     });

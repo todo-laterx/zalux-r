@@ -7425,22 +7425,29 @@ fn merge_call_content(old: &str, new: &str) -> String {
         Ok(())
     }
 
-    /// Trong `threads` (`thread_id`, số tin chưa đọc), trả về các hội thoại có tin đến chưa đọc
-    /// (`ts > conversations.last_seen_ts`) mang `mentions[].uid` là `own_uid` hoặc `"-1"` (@All) —
-    /// nguồn bền vững để khôi phục badge nhắc tên sau khi khởi động lại (không so theo tên hiển thị).
-    /// Hội thoại chưa từng đọc ở máy này (`last_seen_ts = 0`) chỉ xét `unread` tin gần nhất,
-    /// tránh kéo lại nhắc tên cũ đã đọc ở thiết bị khác.
-    pub fn threads_with_unread_mention(&self, threads: &[(String, i64)], own_uid: &str) -> Vec<String> {
-        self.with_read(|conn| {
+    /// Of `threads` (`thread_id`, unread count, server read-marker ts, `last_ts` at capture), returns
+    /// those with an unread incoming message (after `max(last_seen_ts, read marker)`, up to `last_ts`)
+    /// whose `mentions[].uid` is `own_uid` or `"-1"` (@All), to restore mention badges after restart.
+    /// Without any read marker only the latest `unread` messages are scanned, so mentions already
+    /// read on another device stay cleared.
+    pub fn threads_with_unread_mention(
+        &self,
+        threads: &[(String, i64, i64, i64)],
+        own_uid: &str,
+    ) -> Vec<String> {
+        self.with_bg_read(|conn| {
+            // Window over the same rows the unread count covers; visibility only gates matching.
             let Ok(mut stmt) = conn.prepare_cached(
-                "SELECT COALESCE(m.content, '') FROM messages m
-                 WHERE m.thread_id = ?1
-                   AND m.ts > ?2
-                   AND COALESCE(m.direction, '') NOT IN ('me', 'out', 'self')
-                   AND COALESCE(m.msg_type, '') NOT IN ('chat.delete', 'chat.undo')
-                   AND COALESCE(m.trashed, 0) = 0
-                   AND COALESCE(m.hidden, 0) = 0
-                 ORDER BY m.ts DESC LIMIT ?3",
+                "SELECT COALESCE(w.content, '') FROM (
+                    SELECT m.content, m.trashed, m.hidden FROM messages m
+                    WHERE m.thread_id = ?1
+                      AND m.ts > ?2
+                      AND m.ts <= ?4
+                      AND COALESCE(m.direction, '') NOT IN ('me', 'out', 'self')
+                      AND COALESCE(m.msg_type, '') NOT IN ('chat.delete', 'chat.undo')
+                    ORDER BY m.ts DESC LIMIT ?3
+                 ) w
+                 WHERE COALESCE(w.trashed, 0) = 0 AND COALESCE(w.hidden, 0) = 0",
             ) else {
                 return Vec::new();
             };
@@ -7451,18 +7458,21 @@ fn merge_call_content(old: &str, new: &str) -> String {
             };
             threads
                 .iter()
-                .filter(|(tid, unread)| {
+                .filter(|(tid, unread, read_ts, upto_ts)| {
                     if *unread <= 0 {
                         return false;
                     }
                     let seen: i64 = seen_stmt.query_row([tid], |r| r.get(0)).unwrap_or(0);
+                    let since = seen.max(*read_ts);
                     // SQLite: LIMIT âm = không giới hạn.
-                    let limit = if seen > 0 { -1 } else { *unread };
-                    stmt.query_map(rusqlite::params![tid, seen, limit], |r| r.get::<_, String>(0))
+                    let limit = if since > 0 { -1 } else { *unread };
+                    // Cap at the ts captured with `unread` so later arrivals cannot shift the window.
+                    let upto = if *upto_ts > 0 { *upto_ts } else { i64::MAX };
+                    stmt.query_map(rusqlite::params![tid, since, limit, upto], |r| r.get::<_, String>(0))
                         .map(|rows| rows.flatten().any(|c| content_mentions_uid(&c, own_uid)))
                         .unwrap_or(false)
                 })
-                .map(|(tid, _)| tid.clone())
+                .map(|(tid, ..)| tid.clone())
                 .collect()
         })
         .unwrap_or_default()
@@ -10520,11 +10530,22 @@ mod tests {
         // g_mine: tin của chính mình có mentions uid mình -> không tính.
         db.cache_message("g_mine", "me", "", "@Tuấn", 1000, Some("d1"), None, "webchat", tag_me);
 
-        let q = |items: &[(&str, i64)]| {
-            let v: Vec<(String, i64)> = items.iter().map(|(t, n)| (t.to_string(), *n)).collect();
+        let qb = |items: &[(&str, i64, i64, i64)]| {
+            let v: Vec<(String, i64, i64, i64)> =
+                items.iter().map(|(t, n, r, u)| (t.to_string(), *n, *r, *u)).collect();
             let mut hits = db.threads_with_unread_mention(&v, "999");
             hits.sort();
             hits
+        };
+        let q = |items: &[(&str, i64)]| {
+            let v: Vec<(&str, i64, i64, i64)> = items.iter().map(|(t, n)| (*t, *n, 0, 0)).collect();
+            qb(&v)
+        };
+        let set_hidden = |mid: &str| {
+            db.lock()
+                .unwrap()
+                .execute("UPDATE messages SET hidden = 1 WHERE msg_id = ?1", [mid])
+                .unwrap();
         };
         assert_eq!(
             q(&[("g_me", 2), ("g_other", 1), ("g_all", 1), ("g_mine", 1)]),
@@ -10532,6 +10553,19 @@ mod tests {
         );
         assert!(q(&[("g_me", 1)]).is_empty(), "tag nằm ngoài cửa sổ chưa đọc");
         assert!(q(&[("g_me", 0)]).is_empty());
+        // A message newer than the captured last_ts must not push the mention out of the window.
+        assert_eq!(qb(&[("g_me", 1, 0, 1000)]), vec!["g_me".to_string()]);
+        // Server read marker after the mention -> already read.
+        assert!(qb(&[("g_me", 2, 1500, 0)]).is_empty(), "mention before server read marker");
+
+        // Hidden messages still occupy unread window slots; a hidden mention yields no badge.
+        db.cache_message("g_hid", "peer", "An", "@Tuấn ơi", 1000, Some("h1"), None, "webchat", tag_me);
+        db.cache_message("g_hid", "peer", "An", "tin ẩn", 2000, Some("h2"), None, "webchat", "");
+        set_hidden("h2");
+        assert!(q(&[("g_hid", 1)]).is_empty(), "hidden message counts toward the unread window");
+        assert_eq!(q(&[("g_hid", 2)]), vec!["g_hid".to_string()]);
+        set_hidden("h1");
+        assert!(q(&[("g_hid", 2)]).is_empty(), "hidden mention yields no badge");
 
         // Có mốc đọc: xét mọi tin sau `last_seen_ts`, không giới hạn theo số unread.
         db.cache_message("g_seen", "peer", "An", "@Tuấn ơi", 1000, Some("e1"), None, "webchat", tag_me);

@@ -3168,7 +3168,7 @@ impl AppCore {
         self.db.recent_activity_events(my_name, limit)
     }
 
-    pub fn threads_with_unread_mention(&self, threads: &[(String, i64)], own_uid: &str) -> Vec<String> {
+    pub fn threads_with_unread_mention(&self, threads: &[(String, i64, i64, i64)], own_uid: &str) -> Vec<String> {
         self.db.threads_with_unread_mention(threads, own_uid)
     }
 
@@ -8924,6 +8924,7 @@ pub(crate) fn merge_thread_sources(
             &id,
         );
         t["unread"] = json!(n);
+        t["readTs"] = json!(watermark_ts(watermarks, db, &id));
         computed.insert(id, n);
     }
     persist_unread(db, &computed, &reg);
@@ -9048,6 +9049,7 @@ pub(crate) fn merge_thread_sources(
             "last": preview,
             "lastTs": ts,
             "unread": unread_n,
+            "readTs": watermark_ts(watermarks, db, id),
             "avatar": r.map(|x| x.avatar.clone()).unwrap_or_default(),
             "memberAvatars": member_avatars,
             "group": group,
@@ -9962,6 +9964,18 @@ pub(crate) async fn enrich_missing_user_names(core: &AppCore, out: &mut [Value])
 /// 4. Không mốc, chưa từng đọc ở máy này: bộ đếm registry.
 /// Gợi ý server `paramsExt.countUnread` > 0 nâng số đếm lên giá trị của nó
 /// (MAX, không cộng — tránh đếm kép giữa registry/server/cache).
+/// Cached ts of the server read marker (`clearUnreads[].lastMsgId`); 0 if absent or not cached.
+fn watermark_ts(
+    watermarks: &std::collections::HashMap<String, String>,
+    db: &crate::db::Db,
+    id: &str,
+) -> i64 {
+    watermarks
+        .get(id)
+        .and_then(|w| db.msg_ts_by_id(id, w))
+        .unwrap_or(0)
+}
+
 fn resolve_unread(
     r: Option<&crate::db::ConversationRow>,
     hint: i64,

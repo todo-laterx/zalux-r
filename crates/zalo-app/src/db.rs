@@ -1455,42 +1455,29 @@ fn content_mentions_uid(content: &str, uid: &str) -> bool {
         }
         false
     };
-    if let Ok(v) = serde_json::from_str::<Value>(content) {
-        if let Some(arr) = v.get("mentions").and_then(Value::as_array) {
-            if check_arr(arr) {
-                return true;
-            }
+    // `mentions` có thể là mảng hoặc chuỗi JSON của mảng.
+    let check_val = |m: &Value| -> bool {
+        match m {
+            Value::Array(arr) => check_arr(arr),
+            Value::String(s) => matches!(serde_json::from_str::<Value>(s), Ok(Value::Array(arr)) if check_arr(&arr)),
+            _ => false,
         }
-        if let Some(pm) = v.pointer("/propertyExt/mentions") {
-            match pm {
-                Value::Array(arr) if check_arr(arr) => return true,
-                Value::String(s) => {
-                    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(s) {
-                        if check_arr(&arr) {
-                            return true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    if content.contains("\"uid\":\"-1\"")
-        || content.contains("\"uid\": \"-1\"")
-        || content.contains("\"uid\":-1")
-        || content.contains("\"uid\": -1")
-        || content.contains("\\\"uid\\\":\\\"-1\\\"")
-    {
+    };
+    // Chỉ so khớp nguyên giá trị uid sau khi parse (không dò chuỗi con: uid 999 không được khớp 9990).
+    let Ok(v) = serde_json::from_str::<Value>(content) else {
+        return false;
+    };
+    if v.get("mentions").is_some_and(check_val) {
         return true;
     }
-    if !target.is_empty() {
-        return content.contains(&format!("\"uid\":\"{target}\""))
-            || content.contains(&format!("\"uid\": \"{target}\""))
-            || content.contains(&format!("\"uid\":{target}"))
-            || content.contains(&format!("\"uid\": {target}"))
-            || content.contains(&format!("\\\"uid\\\":\\\"{target}\\\""));
+    match v.get("propertyExt") {
+        Some(ext @ Value::Object(_)) => ext.get("mentions").is_some_and(check_val),
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+            .ok()
+            .and_then(|ext| ext.get("mentions").map(check_val))
+            .unwrap_or(false),
+        _ => false,
     }
-    false
 }
 
 impl Db {
@@ -7438,30 +7425,42 @@ fn merge_call_content(old: &str, new: &str) -> String {
         Ok(())
     }
 
-    /// Trong `threads` (`thread_id`, số tin chưa đọc), trả về các hội thoại mà một trong số `unread`
-    /// tin đến gần nhất có `mentions[].uid` là `own_uid` hoặc `"-1"` (@All) — nguồn bền vững để
-    /// khôi phục badge nhắc tên sau khi khởi động lại (không so theo tên hiển thị).
+    /// Trong `threads` (`thread_id`, số tin chưa đọc), trả về các hội thoại có tin đến chưa đọc
+    /// (`ts > conversations.last_seen_ts`) mang `mentions[].uid` là `own_uid` hoặc `"-1"` (@All) —
+    /// nguồn bền vững để khôi phục badge nhắc tên sau khi khởi động lại (không so theo tên hiển thị).
+    /// Hội thoại chưa từng đọc ở máy này (`last_seen_ts = 0`) chỉ xét `unread` tin gần nhất,
+    /// tránh kéo lại nhắc tên cũ đã đọc ở thiết bị khác.
     pub fn threads_with_unread_mention(&self, threads: &[(String, i64)], own_uid: &str) -> Vec<String> {
         self.with_read(|conn| {
             let Ok(mut stmt) = conn.prepare_cached(
-                "SELECT COALESCE(content, '') FROM messages
-                 WHERE thread_id = ?1
-                   AND COALESCE(direction, '') NOT IN ('me', 'out', 'self')
-                   AND COALESCE(msg_type, '') NOT IN ('chat.delete', 'chat.undo')
-                   AND COALESCE(trashed, 0) = 0
-                   AND COALESCE(hidden, 0) = 0
-                 ORDER BY ts DESC LIMIT ?2",
+                "SELECT COALESCE(m.content, '') FROM messages m
+                 WHERE m.thread_id = ?1
+                   AND m.ts > ?2
+                   AND COALESCE(m.direction, '') NOT IN ('me', 'out', 'self')
+                   AND COALESCE(m.msg_type, '') NOT IN ('chat.delete', 'chat.undo')
+                   AND COALESCE(m.trashed, 0) = 0
+                   AND COALESCE(m.hidden, 0) = 0
+                 ORDER BY m.ts DESC LIMIT ?3",
             ) else {
+                return Vec::new();
+            };
+            let Ok(mut seen_stmt) =
+                conn.prepare_cached("SELECT COALESCE(last_seen_ts, 0) FROM conversations WHERE id = ?1")
+            else {
                 return Vec::new();
             };
             threads
                 .iter()
                 .filter(|(tid, unread)| {
-                    *unread > 0
-                        && stmt
-                            .query_map(rusqlite::params![tid, (*unread).min(50)], |r| r.get::<_, String>(0))
-                            .map(|rows| rows.flatten().any(|c| content_mentions_uid(&c, own_uid)))
-                            .unwrap_or(false)
+                    if *unread <= 0 {
+                        return false;
+                    }
+                    let seen: i64 = seen_stmt.query_row([tid], |r| r.get(0)).unwrap_or(0);
+                    // SQLite: LIMIT âm = không giới hạn.
+                    let limit = if seen > 0 { -1 } else { *unread };
+                    stmt.query_map(rusqlite::params![tid, seen, limit], |r| r.get::<_, String>(0))
+                        .map(|rows| rows.flatten().any(|c| content_mentions_uid(&c, own_uid)))
+                        .unwrap_or(false)
                 })
                 .map(|(tid, _)| tid.clone())
                 .collect()
@@ -10533,6 +10532,49 @@ mod tests {
         );
         assert!(q(&[("g_me", 1)]).is_empty(), "tag nằm ngoài cửa sổ chưa đọc");
         assert!(q(&[("g_me", 0)]).is_empty());
+
+        // Có mốc đọc: xét mọi tin sau `last_seen_ts`, không giới hạn theo số unread.
+        db.cache_message("g_seen", "peer", "An", "@Tuấn ơi", 1000, Some("e1"), None, "webchat", tag_me);
+        db.cache_message("g_seen", "peer", "An", "tin 2", 2000, Some("e2"), None, "webchat", "");
+        db.cache_message("g_seen", "peer", "An", "tin 3", 3000, Some("e3"), None, "webchat", "");
+        let set_seen = |ts: i64| {
+            db.lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO conversations (id, updated_at, last_seen_ts) VALUES ('g_seen', 0, ?1)
+                     ON CONFLICT(id) DO UPDATE SET last_seen_ts = ?1",
+                    [ts],
+                )
+                .unwrap();
+        };
+        set_seen(500);
+        assert_eq!(q(&[("g_seen", 1)]), vec!["g_seen".to_string()]);
+        set_seen(1500);
+        assert!(q(&[("g_seen", 5)]).is_empty(), "nhắc tên trước mốc đọc đã được đọc");
+    }
+
+    #[test]
+    fn content_mentions_uid_matches_whole_uid_only() {
+        assert!(content_mentions_uid(r#"{"mentions":[{"uid":999,"pos":0,"len":3}]}"#, "999"));
+        assert!(!content_mentions_uid(r#"{"mentions":[{"uid":9990,"pos":0,"len":3}]}"#, "999"));
+        assert!(!content_mentions_uid(r#"{"mentions":[{"uid":"9990","pos":0,"len":3}]}"#, "999"));
+        assert!(!content_mentions_uid(r#"{"mentions":[{"uid":-10,"pos":0,"len":3}]}"#, "999"));
+        assert!(content_mentions_uid(r#"{"mentions":[{"uid":-1,"pos":0,"len":4}]}"#, ""));
+        // `propertyExt` dạng object với `mentions` là chuỗi JSON, và `propertyExt` là chuỗi JSON.
+        assert!(content_mentions_uid(
+            r#"{"propertyExt":{"mentions":"[{\"uid\":\"999\",\"pos\":0,\"len\":3}]"}}"#,
+            "999"
+        ));
+        assert!(!content_mentions_uid(
+            r#"{"propertyExt":{"mentions":"[{\"uid\":\"9990\",\"pos\":0,\"len\":3}]"}}"#,
+            "999"
+        ));
+        assert!(content_mentions_uid(
+            r#"{"propertyExt":"{\"mentions\":[{\"uid\":\"999\",\"pos\":0,\"len\":3}]}"}"#,
+            "999"
+        ));
+        // `uid` ở chỗ khác (không phải mảng mentions) không được tính.
+        assert!(!content_mentions_uid(r#"{"quote":{"uid":"999"}}"#, "999"));
     }
 
     #[test]

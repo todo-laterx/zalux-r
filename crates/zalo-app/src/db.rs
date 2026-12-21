@@ -4680,7 +4680,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
         &self,
         mode: &str,
         own_uid: &str,
-        own_name: &str,
+        _own_name: &str,
         limit: usize,
     ) -> Result<Vec<Value>, String> {
         if limit == 0 {
@@ -4693,7 +4693,6 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let cap = limit.min(120);
         let mut out = Vec::new();
         let uid = own_uid.trim();
-        let uname_low = own_name.trim().to_lowercase();
 
         let sql = match mode {
             "reactions" => {
@@ -4744,9 +4743,8 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 "mentions" => {
                     let tl = text.to_lowercase();
                     let tf = fold_vi_diacritics(&tl);
-                    let by_text = tl.contains("@all")
-                        || tf.contains("@tat ca")
-                        || (!uname_low.is_empty() && tl.contains(&format!("@{uname_low}")));
+                    // Không so `@<tên mình>`: người khác trùng tên sẽ bị nhận nhầm; nhắc tên thật đi qua `mentions[].uid`.
+                    let by_text = tl.contains("@all") || tf.contains("@tat ca");
                     let by_content = content_mentions_uid(&content, uid);
                     by_text || by_content
                 }
@@ -7446,7 +7444,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
     /// - Bình chọn nhóm (`group.poll`)
     /// - Kết bạn mới (`templateId=16321` / `new_friend`)
     /// - Tin nhắc tên (`@All` hoặc `@<my_name>`)
-    pub fn recent_activity_events(&self, my_name: &str, limit: usize) -> Vec<Value> {
+    pub fn recent_activity_events(&self, _my_name: &str, limit: usize) -> Vec<Value> {
         let mut out: Vec<Value> = Vec::new();
         let mut seen = std::collections::HashSet::<String>::new();
         let owner_uid_opt = self.current_owner_uid();
@@ -7517,8 +7515,6 @@ fn merge_call_content(old: &str, new: &str) -> String {
                     .and_then(|mut st| st.query_row([], |r| r.get::<_, String>(0)))
                     .unwrap_or_default()
             });
-            let me_low = my_name.trim().to_lowercase();
-            let me_folded = fold_vi_diacritics(&me_low);
             if let Ok(mut stmt) = conn.prepare_cached(
                 "SELECT m.thread_id, COALESCE(m.msg_id, ''), COALESCE(m.cli_msg_id, ''),
                         COALESCE(m.sender, ''), COALESCE(m.text, ''), m.ts, m.direction,
@@ -7552,12 +7548,10 @@ fn merge_call_content(old: &str, new: &str) -> String {
                         }
                         let low = text.to_lowercase();
                         let folded = fold_vi_diacritics(&low);
+                        // Chỉ theo uid (không so tên): người khác trùng tên không được tính là nhắc mình.
                         let mentioned = low.contains("@all")
                             || folded.contains("@tat ca")
-                            || content_mentions_uid(&content, &my_uid)
-                            || (!me_low.is_empty()
-                                && (low.contains(&format!("@{me_low}"))
-                                    || folded.contains(&format!("@{me_folded}"))));
+                            || content_mentions_uid(&content, &my_uid);
                         if mentioned {
                             let key = format!("mention:{tid}:{ts}");
                             if !seen.insert(key.clone()) {
@@ -10483,13 +10477,17 @@ mod tests {
     fn filter_messages_global_finds_mentions_and_reactions() {
         let dir = TempDir::new("filter-global");
         let db = Db::open(&dir.0).expect("open db");
-        db.cache_message("g1", "peer", "An", "Chào @Tuấn vào họp nhé", 1000, Some("m1"), None, "webchat", "");
+        let tag_me = r#"{"mentions":[{"uid":"999","pos":5,"len":5}]}"#;
+        let tag_other = r#"{"mentions":[{"uid":"888","pos":0,"len":5}]}"#;
+        db.cache_message("g1", "peer", "An", "Chào @Tuấn vào họp nhé", 1000, Some("m1"), None, "webchat", tag_me);
         db.cache_message("g2", "peer", "Bình", "Thông báo @All gấp", 2000, Some("m2"), None, "webchat", "");
         db.cache_message("t1", "peer", "Chi", "Tin thường có tim", 3000, Some("m3"), None, "webchat", "");
+        // Tag một "Tuấn" khác (uid 888) trùng tên mình -> không được tính là nhắc mình.
+        db.cache_message("g1", "peer", "Dũng", "@Tuấn khác trùng tên", 4000, Some("m4"), None, "webchat", tag_other);
         assert!(db.apply_reaction("m3", "❤️", "u1", false));
 
         let mentions = db.filter_messages_global("mentions", "999", "Tuấn", 20).expect("mentions");
-        assert_eq!(mentions.len(), 2);
+        assert_eq!(mentions.len(), 2, "{mentions:?}");
         assert_eq!(mentions[0]["msgId"], "m2");
         assert_eq!(mentions[1]["msgId"], "m1");
 
@@ -10518,7 +10516,7 @@ mod tests {
             "g1",
             "them",
             "Bình",
-            "Chào @Dô La nhé",
+            "Chào @All nhé",
             1_765_000_002_000,
             Some("m2"),
             None,
@@ -11582,7 +11580,7 @@ mod tests {
             Some("m_other"),
             Some("c_other"),
             "webchat",
-            ""
+            r#"{"mentions":[{"uid":"u1","pos":25,"len":3}]}"#
         ));
 
         // FTS5 tìm khớp cả không dấu lẫn có dấu.

@@ -88,8 +88,8 @@ fn countdown_secs_left(elapsed_ms: u64, duration_ms: u64) -> u32 {
 }
 
 /// Chuẩn hoá thiết bị đang chọn: giữ nguyên nếu chọn `"default"` hoặc còn trong
-/// danh sách, ngược lại rơi về `fallback` (mặc định hệ thống) nếu có, rồi tới
-/// thiết bị đầu tiên; danh sách rỗng thì giữ nguyên giá trị cũ.
+/// danh sách, ngược lại rơi về `fallback` nếu là `"default"` hoặc có trong danh
+/// sách, rồi tới thiết bị đầu tiên; danh sách rỗng thì giữ nguyên giá trị cũ.
 fn normalize_selected_device(selected: &str, available_ids: &[String], fallback: &str) -> String {
     if selected == "default" {
         return "default".to_string();
@@ -97,13 +97,13 @@ fn normalize_selected_device(selected: &str, available_ids: &[String], fallback:
     if available_ids.iter().any(|id| id == selected) {
         return selected.to_string();
     }
-    if available_ids.iter().any(|id| id == fallback) {
+    let Some(first) = available_ids.first() else {
+        return selected.to_string();
+    };
+    if fallback == "default" || available_ids.iter().any(|id| id == fallback) {
         return fallback.to_string();
     }
-    if let Some(first) = available_ids.first() {
-        return first.clone();
-    }
-    selected.to_string()
+    first.clone()
 }
 
 fn is_system_default(id: &str) -> bool {
@@ -503,12 +503,12 @@ impl SettingsModalView {
                     let video_ids: Vec<String> =
                         videos.iter().map(|(path, _, _)| path.clone()).collect();
                     let cand_in = if saved_in.is_empty() {
-                        def_in.clone()
+                        def_in
                     } else {
                         saved_in
                     };
                     let cand_out = if saved_out.is_empty() {
-                        def_out.clone()
+                        def_out
                     } else {
                         saved_out
                     };
@@ -518,9 +518,9 @@ impl SettingsModalView {
                         saved_vid
                     };
                     view.audio_call.selected_input =
-                        normalize_selected_device(&cand_in, &input_ids, &def_in);
+                        normalize_selected_device(&cand_in, &input_ids, "default");
                     view.audio_call.selected_output =
-                        normalize_selected_device(&cand_out, &output_ids, &def_out);
+                        normalize_selected_device(&cand_out, &output_ids, "default");
                     view.audio_call.selected_video =
                         normalize_selected_device(&cand_vid, &video_ids, &def_vid);
                     view.audio_call.inputs = inputs;
@@ -547,13 +547,18 @@ impl SettingsModalView {
         .detach();
     }
 
-    fn save_audio_device_prefs_bg(&self, cx: &mut Context<Self>) {
-        let input = self.audio_call.selected_input.clone();
-        let output = self.audio_call.selected_output.clone();
+    /// Chỉ lưu loại thiết bị vừa đổi: loại còn lại có thể đang hiển thị giá trị
+    /// dự phòng vì thiết bị đã lưu tạm thời bị rút.
+    fn save_audio_device_pref_bg(&self, kind: DeviceDropdown, cx: &mut Context<Self>) {
+        let (input, output) = match kind {
+            DeviceDropdown::Input => (Some(self.audio_call.selected_input.clone()), None),
+            DeviceDropdown::Output => (None, Some(self.audio_call.selected_output.clone())),
+            DeviceDropdown::Video => return,
+        };
         cx.spawn(async move |_, _cx| {
             let _ = crate::app::spawn_bg(async move {
                 tokio::task::spawn_blocking(move || {
-                    crate::api::set_audio_device_prefs(Some(&input), Some(&output));
+                    crate::api::set_audio_device_prefs(input.as_deref(), output.as_deref());
                 })
                 .await
             })
@@ -1124,7 +1129,7 @@ impl SettingsModalView {
             DeviceDropdown::Video => {}
         }
         self.audio_call.open_dropdown = None;
-        self.save_audio_device_prefs_bg(cx);
+        self.save_audio_device_pref_bg(kind, cx);
         cx.notify();
     }
 
@@ -3081,6 +3086,8 @@ mod tests {
         assert_eq!(normalize_selected_device("mic-gone", &ids, "mic-b"), "mic-b");
         // Cả chọn lẫn mặc định đều lạ → thiết bị đầu tiên.
         assert_eq!(normalize_selected_device("mic-gone", &ids, "nope"), "mic-a");
+        // Mặc định hệ thống ("default") không nằm trong danh sách nhưng luôn hợp lệ.
+        assert_eq!(normalize_selected_device("mic-gone", &ids, "default"), "default");
         // Rỗng → mặc định, rồi đầu tiên.
         assert_eq!(normalize_selected_device("", &ids, "mic-c"), "mic-c");
         assert_eq!(normalize_selected_device("", &ids, "nope"), "mic-a");
@@ -3088,6 +3095,7 @@ mod tests {
         let empty: Vec<String> = Vec::new();
         assert_eq!(normalize_selected_device("default", &empty, "default"), "default");
         assert_eq!(normalize_selected_device("mic-a", &empty, "mic-b"), "mic-a");
+        assert_eq!(normalize_selected_device("mic-a", &empty, "default"), "mic-a");
     }
 
     #[test]

@@ -463,14 +463,34 @@ static PREVIEW_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static PREVIEW_ACTIVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "windows")]
 static MCI_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-static RING_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static RING_CHILD: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Child>>> =
-    std::sync::OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingKind {
+    Incoming,
+    Ringback,
+}
+
+/// Chuông cuộc gọi hiện tại. `gen` đổi sau mỗi lần bắt đầu / dừng: luồng phát giữ số cũ phải tự thoát.
+struct RingState {
+    gen: u64,
+    kind: Option<RingKind>,
+    child: Option<std::process::Child>,
+}
+
+static RING: std::sync::Mutex<RingState> = std::sync::Mutex::new(RingState {
+    gen: 0,
+    kind: None,
+    child: None,
+});
+
+fn ring_state() -> std::sync::MutexGuard<'static, RingState> {
+    RING.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[cfg(target_os = "windows")]
 mod win_audio {
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use super::MCI_SEQ;
@@ -577,13 +597,13 @@ mod win_audio {
             .is_ok()
     }
 
-    pub fn run_ringtone_loop(file: std::path::PathBuf, active: &'static AtomicBool) {
-        while active.load(Ordering::SeqCst) {
-            if !play_blocking_until(&file, || active.load(Ordering::SeqCst)) {
+    pub fn run_ringtone_loop(file: &Path, should_continue: impl Fn() -> bool) {
+        while should_continue() {
+            if !play_blocking_until(file, &should_continue) {
                 break;
             }
             for _ in 0..8 {
-                if !active.load(Ordering::SeqCst) {
+                if !should_continue() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -782,12 +802,16 @@ pub fn resolve_ringtone_sound(dir: &Path, cfg: &ShellSettings) -> Option<PathBuf
 
 /// Bắt đầu đổ chuông lặp lại khi có cuộc gọi đến (tự dừng khi gọi `stop_ringtone_loop`).
 pub fn start_ringtone_loop() {
-    start_ring_loop(resolve_ringtone_sound);
+    start_ring_loop(RingKind::Incoming, resolve_ringtone_sound);
 }
 
+/// Bắt đầu chuông chờ khi gọi đi. Gọi lại khi chuông chờ đang kêu (`calling` rồi `ringing`) thì giữ nguyên.
 pub fn start_ringback_loop() {
+    if ring_state().kind == Some(RingKind::Ringback) {
+        return;
+    }
     stop_ringtone_loop();
-    start_ring_loop(resolve_ringback_sound);
+    start_ring_loop(RingKind::Ringback, resolve_ringback_sound);
 }
 
 fn resolve_ringback_sound(dir: &Path, cfg: &ShellSettings) -> Option<PathBuf> {
@@ -798,79 +822,92 @@ fn resolve_ringback_sound(dir: &Path, cfg: &ShellSettings) -> Option<PathBuf> {
     resolve_ringtone_sound(dir, cfg)
 }
 
-fn start_ring_loop(resolve: fn(&Path, &ShellSettings) -> Option<PathBuf>) {
-    use std::sync::atomic::Ordering;
+fn start_ring_loop(kind: RingKind, resolve: fn(&Path, &ShellSettings) -> Option<PathBuf>) {
     let cfg = window_state::settings();
     if !cfg.sound {
         return;
     }
-    if RING_ACTIVE.swap(true, Ordering::SeqCst) {
-        return; // đã đang đổ chuông
-    }
-    let dir = sounds_dir();
-    let Some(file) = resolve(&dir, &cfg) else {
-        RING_ACTIVE.store(false, Ordering::SeqCst);
+    let Some(file) = resolve(&sounds_dir(), &cfg) else {
         return;
+    };
+    let Some(gen) = begin_ring(kind) else {
+        return; // đã đang đổ chuông
     };
     std::thread::spawn(move || {
         #[cfg(target_os = "windows")]
-        {
-            win_audio::run_ringtone_loop(file, &RING_ACTIVE);
-            return;
-        }
+        win_audio::run_ringtone_loop(&file, || ring_state().gen == gen);
         #[cfg(not(target_os = "windows"))]
-        while RING_ACTIVE.load(Ordering::SeqCst) {
-            let Some(child) = spawn_player(&file) else {
-                break;
-            };
-            let cell = RING_CHILD.get_or_init(|| std::sync::Mutex::new(None));
-            if let Ok(mut g) = cell.lock() {
-                *g = Some(child);
-            }
-            // Chờ phát xong 1 lượt (poll nhẹ để ngắt tức thì khi người dùng nghe/từ chối).
-            loop {
-                if !RING_ACTIVE.load(Ordering::SeqCst) {
-                    if let Ok(mut g) = cell.lock() {
-                        if let Some(mut c) = g.take() {
-                            let _ = c.kill();
-                            let _ = c.wait();
-                        }
-                    }
-                    return;
-                }
-                let finished = if let Ok(mut g) = cell.lock() {
-                    match g.as_mut() {
-                        Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
-                        None => true,
-                    }
-                } else {
-                    true
-                };
-                if finished {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(120));
-            }
-            // Nghỉ ngắn giữa 2 hồi chuông.
-            for _ in 0..8 {
-                if !RING_ACTIVE.load(Ordering::SeqCst) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
+        run_ring_loop(gen, || spawn_player(&file));
+        // Không phát được thì trả lượt lại để lần gọi sau thử tiếp.
+        let mut ring = ring_state();
+        if ring.gen == gen {
+            ring.kind = None;
         }
     });
 }
 
+/// Mở lượt chuông mới và trả về `gen` của nó, `None` nếu đang có chuông khác.
+fn begin_ring(kind: RingKind) -> Option<u64> {
+    let mut ring = ring_state();
+    if ring.kind.is_some() {
+        return None;
+    }
+    ring.kind = Some(kind);
+    ring.gen += 1;
+    Some(ring.gen)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_ring_loop(gen: u64, play: impl Fn() -> Option<std::process::Child>) {
+    while ring_state().gen == gen {
+        let Some(mut child) = play() else {
+            break;
+        };
+        {
+            let mut ring = ring_state();
+            if ring.gen != gen {
+                // Bị dừng trong lúc trình phát đang khởi động.
+                drop(ring);
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            ring.child = Some(child);
+        }
+        // Chờ phát xong 1 lượt (`stop_ringtone_loop` tắt trình phát ngay khi người dùng nghe/từ chối).
+        loop {
+            let mut ring = ring_state();
+            if ring.gen != gen {
+                return;
+            }
+            let finished = match ring.child.as_mut() {
+                Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
+                None => true,
+            };
+            drop(ring);
+            if finished {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        // Nghỉ ngắn giữa 2 hồi chuông.
+        for _ in 0..8 {
+            if ring_state().gen != gen {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
 /// Dừng đổ chuông cuộc gọi đến ngay lập tức.
 pub fn stop_ringtone_loop() {
-    use std::sync::atomic::Ordering;
-    RING_ACTIVE.store(false, Ordering::SeqCst);
-    if let Ok(mut g) = RING_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-        if let Some(mut c) = g.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+    let mut ring = ring_state();
+    ring.gen += 1;
+    ring.kind = None;
+    if let Some(mut c) = ring.child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
     }
 }
 
@@ -1107,6 +1144,43 @@ mod tests {
             .lock()
             .unwrap() = Some(child);
         assert!(!preview_is_playing());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restarted_ring_ends_the_previous_loop() {
+        use std::time::Duration;
+        let ring = |gen| {
+            std::thread::spawn(move || {
+                run_ring_loop(gen, || {
+                    std::process::Command::new("sleep").arg("30").spawn().ok()
+                })
+            })
+        };
+        let within_2s = |done: &dyn Fn() -> bool| {
+            (0..200).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                done()
+            })
+        };
+
+        let gen = begin_ring(RingKind::Ringback).unwrap();
+        let first = ring(gen);
+        assert!(within_2s(&|| ring_state().child.is_some()));
+        // `calling` rồi `ringing`: vẫn là lượt chuông cũ
+        start_ringback_loop();
+        assert_eq!(ring_state().gen, gen);
+
+        // dừng rồi đổ chuông lại ngay: luồng cũ phải thoát dù chuông mới đang kêu
+        stop_ringtone_loop();
+        let second = ring(begin_ring(RingKind::Incoming).unwrap());
+        assert!(within_2s(&|| first.is_finished()));
+        assert!(within_2s(&|| ring_state().child.is_some()));
+        assert!(!second.is_finished());
+
+        stop_ringtone_loop();
+        assert!(ring_state().child.is_none());
+        assert!(within_2s(&|| second.is_finished()));
     }
 
     #[test]

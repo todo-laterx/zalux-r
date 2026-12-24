@@ -2834,10 +2834,12 @@ fn render_hover_toolbar(
                     s.close_popovers();
                     let is_group = s.active_thread().is_some_and(|t| t.group);
                     let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
-                    let album = run.len() > 1;
+                    let mut msgs: Vec<_> =
+                        run.into_iter().filter_map(|i| s.messages.get(i).cloned()).collect();
+                    let album = msgs.len() > 1;
                     s.forward_media = None;
-                    s.forward_for = (!album).then_some(idx);
-                    s.forward_batch = album.then_some(run);
+                    s.forward_for = if album { None } else { msgs.pop() };
+                    s.forward_batch = album.then_some(msgs);
                     s.forward_search.clear();
                     cx.notify();
                 });

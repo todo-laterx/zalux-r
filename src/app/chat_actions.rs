@@ -1591,11 +1591,11 @@ fn remove_deleted_from_store(
     let before = s.messages.len();
     s.messages
         .retain(|m| !(gone_ids.contains(&m.id) || gone_cli_ids.contains(&m.cli_id)));
+    s.drop_forward_msgs(|m| gone_ids.contains(&m.id) || gone_cli_ids.contains(&m.cli_id));
     if s.messages.len() != before {
         // Vô hiệu các chỉ số `usize` phụ thuộc vị trí trong `s.messages` (như nhánh WS `delete`).
         s.selected_msgs.clear();
         clear_select_drag_state(s);
-        s.forward_for = None;
         s.hovered_msg_idx = None;
         s.msg_menu = None;
         s.react_for = None;
@@ -5015,14 +5015,14 @@ pub fn forward_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
         indices.sort_unstable();
         indices.dedup();
         s.forward_for = None;
-        s.forward_batch = Some(indices);
+        s.forward_batch = Some(indices.into_iter().filter_map(|i| msg_at(s, i)).collect());
         cx.notify();
     });
 }
 
 pub fn forward_batch_now(
     store: Entity<AppStore>,
-    indices: Vec<usize>,
+    msgs: Vec<api::Message>,
     targets: Vec<String>,
     note: String,
     cx: &mut App,
@@ -5035,19 +5035,10 @@ pub fn forward_batch_now(
         let Some(tid) = s.active.clone() else {
             return;
         };
-        if indices.is_empty() || targets.is_empty() {
+        if msgs.is_empty() || targets.is_empty() {
             return;
         }
-        let mut items = Vec::new();
-        for idx in indices {
-            let Some(m) = s.messages.get(idx) else {
-                continue;
-            };
-            items.push(build_forward_payload(m));
-        }
-        if items.is_empty() {
-            return;
-        }
+        let items: Vec<_> = msgs.iter().map(build_forward_payload).collect();
         (s.session_gen, tid, items)
     };
 
@@ -5521,7 +5512,7 @@ pub fn open_forward_for_media_item(
         s.forward_search.clear();
         if let Some(idx) = mem_idx {
             s.forward_media = None;
-            s.forward_for = Some(idx);
+            s.forward_for = msg_at(s, idx);
         } else {
             s.forward_for = None;
             s.forward_media = Some(crate::app::ForwardMediaTarget {
@@ -5704,8 +5695,8 @@ pub fn save_media_item_to_cloud_now(
     };
 
     // Đường chuẩn 1: tin nhắn gốc đang nằm trong `s.messages` → dùng thẳng `forward_many_now` giống chuột phải ở chat!
-    if let Some(idx) = mem_idx {
-        forward_many_now(store, idx, vec![cloud_id], String::new(), cx);
+    if let Some(m) = mem_idx.and_then(|i| msg_at(store.read(cx), i)) {
+        forward_many_now(store, m, vec![cloud_id], String::new(), cx);
         return;
     }
 
@@ -5897,7 +5888,7 @@ pub fn save_url_to_cloud_now(store: Entity<AppStore>, url: String, name: String,
 
 pub fn forward_many_now(
     store: Entity<AppStore>,
-    idx: usize,
+    m: api::Message,
     targets: Vec<String>,
     note: String,
     cx: &mut App,
@@ -5907,7 +5898,6 @@ pub fn forward_many_now(
         if !s.logged_in {
             return;
         }
-        let Some(m) = msg_at(s, idx) else { return };
         let Some(tid) = s.active.clone() else {
             return;
         };
@@ -8821,6 +8811,46 @@ mod multi_select_range_tests {
         let mut indices = vec![0, 3, 121];
         shift_selection_indices(&mut indices, 50);
         assert_eq!(indices, vec![50, 53, 171]);
+    }
+
+    #[test]
+    fn forward_dialog_keeps_picked_messages_when_list_changes() {
+        let msg = |id: &str| api::Message {
+            id: id.into(),
+            ..Default::default()
+        };
+        let delete = |s: &mut AppStore, ids: &[&str]| {
+            let gone: HashSet<String> = ids.iter().map(|id| id.to_string()).collect();
+            remove_deleted_from_store(s, &gone, &HashSet::new());
+        };
+        let picked = |s: &AppStore| -> Vec<String> {
+            s.forward_msgs().iter().map(|m| m.id.clone()).collect()
+        };
+
+        let mut s = AppStore::new();
+        s.messages = vec![msg("text"), msg("a"), msg("b"), msg("c")];
+        s.forward_batch = Some(s.messages[1..].to_vec());
+
+        // Tin phía trên cụm ảnh bị xoá: vẫn gửi đúng các ảnh đã chọn.
+        delete(&mut s, &["text"]);
+        assert_eq!(picked(&s), ["a", "b", "c"]);
+
+        // Ảnh trong cụm bị xoá thì bỏ ra, không lấy tin khác thế chỗ; hết ảnh thì đóng hộp thoại.
+        s.messages.push(msg("d"));
+        delete(&mut s, &["b"]);
+        assert_eq!(picked(&s), ["a", "c"]);
+        delete(&mut s, &["c"]);
+        assert_eq!(picked(&s), ["a"]);
+        delete(&mut s, &["a"]);
+        assert!(s.forward_batch.is_none() && s.forward_for.is_none());
+
+        // Chuyển tiếp một tin đơn lẻ.
+        s.messages.insert(0, msg("e"));
+        s.forward_for = s.messages.last().cloned();
+        delete(&mut s, &["e"]);
+        assert_eq!(picked(&s), ["d"]);
+        delete(&mut s, &["d"]);
+        assert!(s.forward_for.is_none());
     }
 }
 

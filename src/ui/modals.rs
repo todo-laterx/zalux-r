@@ -542,17 +542,6 @@ impl GlobalModalsView {
         }
     }
 
-    fn current_forward_indices(&self, cx: &App) -> Vec<usize> {
-        let s = self.store.read(cx);
-        if let Some(batch) = s.forward_batch.as_ref().filter(|v| !v.is_empty()) {
-            batch.clone()
-        } else if let Some(idx) = s.forward_for {
-            vec![idx]
-        } else {
-            Vec::new()
-        }
-    }
-
     fn submit_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.forward_picked.is_empty() {
             return;
@@ -563,14 +552,13 @@ impl GlobalModalsView {
         if let Some(media) = forward_media {
             chat_actions::forward_media_now(self.store.clone(), media, targets, note, cx);
         } else {
-            let indices = self.current_forward_indices(cx);
-            if indices.is_empty() {
-                return;
-            }
-            if indices.len() == 1 {
-                chat_actions::forward_many_now(self.store.clone(), indices[0], targets, note, cx);
+            let mut msgs = self.store.read(cx).forward_msgs().to_vec();
+            if msgs.len() > 1 {
+                chat_actions::forward_batch_now(self.store.clone(), msgs, targets, note, cx);
+            } else if let Some(m) = msgs.pop() {
+                chat_actions::forward_many_now(self.store.clone(), m, targets, note, cx);
             } else {
-                chat_actions::forward_batch_now(self.store.clone(), indices, targets, note, cx);
+                return;
             }
         }
         self.forward_picked.clear();
@@ -732,7 +720,7 @@ impl GlobalModalsView {
     // -----------------------------------------------------------------------
     fn render_forward_dialog(
         &mut self,
-        indices: Vec<usize>,
+        msgs: Vec<api::Message>,
         forward_media: Option<ForwardMediaTarget>,
         lang: Lang,
         pal: Palette,
@@ -742,7 +730,7 @@ impl GlobalModalsView {
         let key = if let Some(ref m) = forward_media {
             format!("media:{}:{}:{}:{}", m.thread_id, m.msg_id, m.cli_id, m.url)
         } else {
-            format!("{indices:?}")
+            format!("{:?}", msgs.iter().map(|m| &m.id).collect::<Vec<_>>())
         };
         if self.forward_last_key != key {
             self.forward_last_key = key;
@@ -774,15 +762,15 @@ impl GlobalModalsView {
                     m.url.chars().take(120).collect::<String>()
                 }
             } else {
-                let first = s.messages.get(*indices.first()?)?.clone();
-                if indices.len() > 1 {
+                let first = msgs.first()?;
+                if msgs.len() > 1 {
                     if lang.is_en() {
-                        format!("{} selected messages", indices.len())
+                        format!("{} selected messages", msgs.len())
                     } else {
-                        format!("{} tin nhắn đã chọn", indices.len())
+                        format!("{} tin nhắn đã chọn", msgs.len())
                     }
                 } else if first.text.trim().is_empty() {
-                    api::preview_text(&first)
+                    api::preview_text(first)
                 } else {
                     first.text.chars().take(120).collect()
                 }
@@ -824,12 +812,12 @@ impl GlobalModalsView {
             (snippet, targets, picked_threads, zalo_names)
         };
 
-        let is_multi = forward_media.is_none() && indices.len() > 1;
+        let is_multi = forward_media.is_none() && msgs.len() > 1;
         let title = if is_multi {
             if lang.is_en() {
-                format!("Share {} messages", indices.len())
+                format!("Share {} messages", msgs.len())
             } else {
-                format!("Chia sẻ {} tin nhắn", indices.len())
+                format!("Chia sẻ {} tin nhắn", msgs.len())
             }
         } else {
             t(lang, "Chia sẻ tin nhắn", "Share message").to_string()
@@ -4967,7 +4955,7 @@ impl Render for GlobalModalsView {
         let (
             lang,
             pal,
-            forward_indices,
+            forward_msgs,
             forward_media,
             poll_modal_open,
             reminder_modal_open,
@@ -4985,17 +4973,10 @@ impl Render for GlobalModalsView {
             group_link_preview,
         ) = {
             let s = self.store.read(cx);
-            let fwd = if let Some(b) = s.forward_batch.as_ref().filter(|v| !v.is_empty()) {
-                b.clone()
-            } else if let Some(i) = s.forward_for {
-                vec![i]
-            } else {
-                Vec::new()
-            };
             (
                 s.lang(),
                 palette(&s.shell_settings.theme),
-                fwd,
+                s.forward_msgs().to_vec(),
                 s.forward_media.clone(),
                 s.poll_modal_open,
                 s.reminder_modal_open,
@@ -5102,9 +5083,9 @@ impl Render for GlobalModalsView {
 
         let mut layers: Vec<AnyElement> = Vec::new();
 
-        if !forward_indices.is_empty() || forward_media.is_some() {
+        if !forward_msgs.is_empty() || forward_media.is_some() {
             if let Some(el) = self.render_forward_dialog(
-                forward_indices,
+                forward_msgs,
                 forward_media,
                 lang,
                 pal,

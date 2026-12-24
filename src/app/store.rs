@@ -189,7 +189,9 @@ pub struct AppStore {
     pub react_for: Option<usize>,
     pub hovered_msg_idx: Option<usize>,
     pub hovered_msg_gen: u64,
-    pub forward_for: Option<usize>,
+    /// Bản sao tin cần chuyển tiếp (như `reply_to`), không nhớ vị trí trong `messages`
+    /// vì vị trí lệch khi có tin bị xoá, nạp thêm trang hoặc cắt bớt cửa sổ (#231).
+    pub forward_for: Option<api::Message>,
     pub forward_media: Option<ForwardMediaTarget>,
     pub forward_search: String,
     pub reply_to: Option<api::Message>,
@@ -315,7 +317,7 @@ pub struct AppStore {
     pub select_drag_active: bool,
     pub select_drag_mode_add: bool,
     pub select_drag_base: Vec<usize>,
-    pub forward_batch: Option<Vec<usize>>,
+    pub forward_batch: Option<Vec<api::Message>>,
     pub msg_preview_modal: Option<MsgPreviewModalState>,
 
     // --- Trạng thái phát âm thanh Voice & Trình xem hồ sơ ---
@@ -1543,6 +1545,31 @@ impl AppStore {
         self.react_for = None;
         self.react_more_open = false;
         self.side_filter_open = false;
+    }
+
+    /// Các tin đang chọn trong hộp thoại Chuyển tiếp.
+    pub fn forward_msgs(&self) -> &[api::Message] {
+        self.forward_batch
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .or(self.forward_for.as_ref().map(std::slice::from_ref))
+            .unwrap_or_default()
+    }
+
+    /// Bỏ tin vừa bị xoá hoặc thu hồi khỏi hộp thoại Chuyển tiếp; không còn tin nào thì đóng.
+    pub fn drop_forward_msgs(&mut self, gone: impl Fn(&api::Message) -> bool) {
+        if self.forward_for.as_ref().is_some_and(&gone) {
+            self.forward_for = None;
+        }
+        if let Some(mut batch) = self.forward_batch.take() {
+            batch.retain(|m| !gone(m));
+            if batch.len() > 1 {
+                self.forward_batch = Some(batch);
+            } else {
+                // Còn một tin thì gửi như tin đơn lẻ để hộp thoại tự đóng sau khi gửi.
+                self.forward_for = batch.pop();
+            }
+        }
     }
 
     /// Kiểm tra xem có bất kỳ modal/overlay chặn toàn màn hình nào đang mở hay không

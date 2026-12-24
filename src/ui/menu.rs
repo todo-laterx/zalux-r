@@ -541,7 +541,7 @@ fn run_msg_action(
             store.update(cx, |s, cx| {
                 s.forward_batch = None;
                 s.forward_media = None;
-                s.forward_for = Some(idx);
+                s.forward_for = s.messages.get(idx).cloned();
                 cx.notify();
             });
         }
@@ -614,7 +614,9 @@ fn run_msg_action(
             let cloud = chat_actions::resolve_cloud_id(store.read(cx));
             match cloud {
                 Some(cid) => {
-                    chat_actions::forward_many_now(store.clone(), idx, vec![cid], String::new(), cx)
+                    if let Some(m) = store.read(cx).messages.get(idx).cloned() {
+                        chat_actions::forward_many_now(store.clone(), m, vec![cid], String::new(), cx)
+                    }
                 }
                 None => {
                     store.update(cx, |s, cx| {

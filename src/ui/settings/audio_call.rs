@@ -323,6 +323,12 @@ impl AudioCallState {
         }
     }
 
+    fn finish_bg_model_install(&mut self, gen: u64, installed: bool) -> bool {
+        self.bg_model_downloading = false;
+        self.bg_model_installed |= installed;
+        installed && self.cam_preview_gen == gen
+    }
+
     /// Dừng mọi kiểm tra âm thanh (loa thử, ghi thử, nghe lại, loopback).
     pub(super) fn stop_audio_tests(&mut self) {
         self.stop_speaker_test();
@@ -991,6 +997,37 @@ impl SettingsModalView {
         cx.notify();
     }
 
+    async fn install_bg_model(
+        this: &gpui::WeakEntity<Self>,
+        gen: u64,
+        running_preview: Option<zalo_app::call_video::SettingsCameraPreview>,
+        cx: &mut AsyncApp,
+    ) -> bool {
+        let res = crate::app::spawn_bg(async move {
+            tokio::task::spawn_blocking(move || drop(running_preview))
+                .await
+                .map_err(|e| e.to_string())?;
+            crate::system::webcam_bg::ensure_model_installed().await
+        })
+        .await;
+        let error = match res {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(e),
+            Err(e) => Some(e.to_string()),
+        };
+        this.update(cx, |view, cx| {
+            let open_camera = view
+                .audio_call
+                .finish_bg_model_install(gen, error.is_none());
+            if let Some(e) = error {
+                view.apply_cam_start_result(gen, Err(e), cx);
+            }
+            cx.notify();
+            open_camera
+        })
+        .unwrap_or(false)
+    }
+
     fn start_cam_preview(&mut self, cx: &mut Context<Self>) {
         if self.audio_call.cam_preview_active || self.audio_call.cam_preview_starting {
             return;
@@ -1012,10 +1049,10 @@ impl SettingsModalView {
         self.ensure_cam_poll(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
+            if needs_model && !Self::install_bg_model(&this, gen, None, cx).await {
+                return;
+            }
             let res = crate::app::spawn_bg(async move {
-                if needs_model {
-                    crate::system::webcam_bg::ensure_model_installed().await?;
-                }
                 tokio::task::spawn_blocking(move || {
                     crate::api::start_settings_camera_preview_with_bg(
                         &device, &filter, mirror, &bg_mode, &bg_image,
@@ -1030,15 +1067,7 @@ impl SettingsModalView {
                 Ok(Err(e)) => Err(e),
                 Err(e) => Err(e.to_string()),
             };
-            let _ = this.update(cx, |view, cx| {
-                if needs_model {
-                    view.audio_call.bg_model_downloading = false;
-                    if result.is_ok() {
-                        view.audio_call.bg_model_installed = true;
-                    }
-                }
-                view.apply_cam_start_result(gen, result, cx);
-            });
+            let _ = this.update(cx, |view, cx| view.apply_cam_start_result(gen, result, cx));
         })
         .detach();
     }
@@ -1051,7 +1080,7 @@ impl SettingsModalView {
         if !self.audio_call.cam_preview_active && !self.audio_call.cam_preview_starting {
             return;
         }
-        let old = self.audio_call.cam_preview.take();
+        let mut old = self.audio_call.cam_preview.take();
         self.audio_call.cam_frame_seq = 0;
         self.audio_call.cam_preview_active = false;
         self.audio_call.cam_preview_starting = true;
@@ -1071,10 +1100,10 @@ impl SettingsModalView {
         self.ensure_cam_poll(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
+            if needs_model && !Self::install_bg_model(&this, gen, old.take(), cx).await {
+                return;
+            }
             let res = crate::app::spawn_bg(async move {
-                if needs_model {
-                    crate::system::webcam_bg::ensure_model_installed().await?;
-                }
                 tokio::task::spawn_blocking(move || {
                     drop(old);
                     match crate::api::start_settings_camera_preview_with_bg(
@@ -1098,15 +1127,7 @@ impl SettingsModalView {
                 Ok(Err(e)) => Err(e),
                 Err(e) => Err(e.to_string()),
             };
-            let _ = this.update(cx, |view, cx| {
-                if needs_model {
-                    view.audio_call.bg_model_downloading = false;
-                    if result.is_ok() {
-                        view.audio_call.bg_model_installed = true;
-                    }
-                }
-                view.apply_cam_start_result(gen, result, cx);
-            });
+            let _ = this.update(cx, |view, cx| view.apply_cam_start_result(gen, result, cx));
         })
         .detach();
     }
@@ -3066,6 +3087,30 @@ mod tests {
             let v = countdown_secs_left(elapsed, 4_000);
             assert!(v <= 4, "countdown {v} vượt thời lượng 4s tại elapsed={elapsed}");
         }
+    }
+
+    #[test]
+    fn camera_stays_closed_when_the_preview_stops_during_the_model_download() {
+        let mut state = AudioCallState::default();
+        state.cam_preview_starting = true;
+        state.bg_model_downloading = true;
+        let gen = state.cam_preview_gen;
+
+        state.stop_cam_preview();
+
+        assert!(!state.finish_bg_model_install(gen, true));
+        assert!(state.bg_model_installed);
+        assert!(!state.bg_model_downloading);
+    }
+
+    #[test]
+    fn camera_opens_after_the_model_download_only_when_it_succeeded() {
+        let mut state = AudioCallState::default();
+        let gen = state.cam_preview_gen;
+
+        assert!(!state.finish_bg_model_install(gen, false));
+        assert!(!state.bg_model_installed);
+        assert!(state.finish_bg_model_install(gen, true));
     }
 
     #[test]

@@ -734,14 +734,20 @@ fn remap_partners_to_short(ring: &mut GroupRing) {
         .collect();
 }
 
-fn clear_pending(core: &AppCore, err: &str) {
-    if let Ok(mut st) = core.group.lock() {
+fn end_failed_call(core: &AppCore, ring: &GroupRing, gen: u64, err: &str) {
+    {
+        let Ok(mut st) = core.group.lock() else {
+            return;
+        };
+        if st.gen != gen {
+            return;
+        }
         stop_media(&mut st);
         st.ring = None;
         st.phase = "ended".into();
         st.error = Some(err.to_string());
     }
-    emit(core);
+    emit_ended(core, &ring.call_id, ring.effective_group_id());
 }
 
 // ---------------------------------------------------------------------------
@@ -952,7 +958,7 @@ pub async fn start(
     let resp = match group_http(core, 12433, &payload).await {
         Ok(v) => v,
         Err(e) => {
-            clear_pending(core, &e);
+            end_failed_call(core, &ring, gen, &e);
             return Err(e);
         }
     };
@@ -972,7 +978,7 @@ pub async fn start(
         } else {
             format!("Không tạo được cuộc gọi nhóm (err={ec12433}, status={st12433})")
         };
-        clear_pending(core, &err);
+        end_failed_call(core, &ring, gen, &err);
         return Err(err);
     }
     ring.absorb_signal_response(&resp);
@@ -1155,13 +1161,13 @@ pub async fn accept(core: &Arc<AppCore>, call_id: &str) -> Result<Value, String>
         let resp = match group_http(core, op, &payload).await {
             Ok(v) => v,
             Err(e) => {
-                clear_pending(core, &e);
+                end_failed_call(core, &ring, gen, &e);
                 return Err(e);
             }
         };
         if group_failed(&resp, op == 12043) {
             let err = "Không vào được cuộc gọi nhóm".to_string();
-            clear_pending(core, &err);
+            end_failed_call(core, &ring, gen, &err);
             return Err(err);
         }
         glog(core, format!("step {op} err={}", resp.get("error_code").and_then(|x| x.as_i64()).unwrap_or(-1)));
@@ -2203,13 +2209,13 @@ pub async fn rejoin(
     let resp = match group_http(core, 12043, &join_p).await {
         Ok(v) => v,
         Err(e) => {
-            clear_pending(core, &e);
+            end_failed_call(core, &ring, gen, &e);
             return Err(e);
         }
     };
     if group_failed(&resp, true) {
         let err = "Cuộc gọi nhóm đã kết thúc".to_string();
-        clear_pending(core, &err);
+        end_failed_call(core, &ring, gen, &err);
         return Err(err);
     }
     ring.absorb_signal_response(&resp);
@@ -2505,6 +2511,76 @@ mod tests {
             .expect_err("phải từ chối khi screen_share_pending=true");
         assert!(err.contains("Đang mở"), "unexpected err: {err}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn core_with_events(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        Arc<AppCore>,
+        tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
+    ) {
+        let dir = std::env::temp_dir().join(format!("zalo-app-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = Arc::new(AppCore::new(dir.clone(), tx).expect("core"));
+        core.db.set_setting("short_uid", "466795960");
+        (dir, core, rx)
+    }
+
+    fn group_events(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
+    ) -> Vec<(String, Value)> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|(name, _)| name.starts_with("group-call-"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn failed_start_tells_the_ui_the_call_ended() {
+        let (dir, core, mut rx) = core_with_events("grp-start-failed");
+        let member = ("1199030532497728607".into(), "Minh Anh".into(), String::new());
+
+        start(&core, "g511554024108118419", "Nhóm test", "", false, &[member])
+            .await
+            .expect_err("no session, so the request must fail");
+
+        let events = group_events(&mut rx);
+        let (last, ended) = events.last().expect("events");
+        assert_eq!(events[0].1["state"], "calling");
+        assert_eq!(last, "group-call-ended");
+        assert_eq!(ended["call_id"], events[0].1["call_id"]);
+        assert!(!core.group.active());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn late_failure_leaves_a_newer_call_alone() {
+        let (dir, core, mut rx) = core_with_events("grp-late-failure");
+        let ring = |call_id| {
+            GroupRing::new_outgoing(
+                call_id,
+                "511554024108118419".to_string(),
+                "Nhóm test".to_string(),
+                String::new(),
+                466795960,
+                false,
+                vec![],
+            )
+        };
+        let old_gen = core.group.next_gen();
+        {
+            let mut st = core.group.lock().unwrap();
+            st.ring = Some(ring(1_500_000_002));
+            st.phase = "calling".into();
+            st.gen = core.group.next_gen();
+        }
+
+        end_failed_call(&core, &ring(1_500_000_001), old_gen, "timeout");
+
+        assert!(group_events(&mut rx).is_empty());
+        assert!(core.group.active());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

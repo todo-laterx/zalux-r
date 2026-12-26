@@ -1228,11 +1228,7 @@ impl SettingsModalView {
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |this, store, cx| {
-            let stop_audio_tests = {
-                let s = store.read(cx);
-                !s.settings_open || s.call_state.is_some() || s.group_call.is_some()
-            };
-            if stop_audio_tests {
+            if audio_call::device_tests_blocked(store.read(cx)) {
                 this.audio_call.stop_all_tests();
             }
             if !store.read(cx).settings_open {

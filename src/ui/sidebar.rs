@@ -1412,12 +1412,11 @@ impl SidebarView {
                             cx.notify();
                         }
                     }
-                    "escape" => {
-                        if this.store.read(cx).search_open {
+                    "escape"
+                        if this.store.read(cx).search_open => {
                             cx.stop_propagation();
                             this.close_search(window, cx);
                         }
-                    }
                     _ => {}
                 }
             }))

@@ -790,7 +790,7 @@ pub fn parse_bank_syntax(text: &str) -> Option<BankCardInfo> {
         }
         if !line_had && line_idx > 0 && holder_lines.is_empty() {
             let clean = line
-                .trim_start_matches(|c: char| matches!(c, '-' | ':' | '•' | ' '))
+                .trim_start_matches(['-', ':', '•', ' '])
                 .trim();
             if (3..=56).contains(&clean.len())
                 && clean.chars().all(|c| c.is_alphabetic() || c.is_whitespace())
@@ -1568,7 +1568,7 @@ fn set_msg_hover(store: &Entity<AppStore>, msg_idx: usize, hovered: bool, cx: &m
             cx.background_executor()
                 .timer(Duration::from_millis(180))
                 .await;
-            let _ = st.update(cx, |s, cx| {
+            st.update(cx, |s, cx| {
                 if s.hovered_msg_gen == gen && s.hovered_msg_idx == Some(msg_idx) {
                     HOVER_RX_CLIPPED.with(|c| c.set(None));
                     s.hovered_msg_idx = None;
@@ -6882,7 +6882,7 @@ fn extract_card_bg_gradient(bg: &str) -> Option<Background> {
     let low = bg.to_ascii_lowercase();
     if low.starts_with("linear-gradient(") {
         let mut colors: Vec<Hsla> = Vec::new();
-        for tok in bg.split(|c: char| matches!(c, '(' | ')' | ',' | ' ')) {
+        for tok in bg.split(['(', ')', ',', ' ']) {
             let t = tok.trim();
             if t.starts_with('#') {
                 if let Some(c) = parse_hex_color(t) {

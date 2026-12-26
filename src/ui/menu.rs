@@ -2474,7 +2474,7 @@ pub fn render_quick_react_bar(
     let compact_h = BAR_H + 14.0;
     let bar_h = if more_open {
         // Chỉ gồm thanh trên cùng (kéo thả trực tiếp) + header + lưới 6 cột (bỏ hàng chip dư ở giữa)
-        let grid_rows = (EXTRA_REACTIONS.len() + 5) / 6;
+        let grid_rows = EXTRA_REACTIONS.len().div_ceil(6);
         let grid_h = grid_rows as f64 * 36.0 + grid_rows.saturating_sub(1) as f64 * 4.0;
         16.0 + 38.0 + 17.0 + 28.0 + 8.0 + grid_h
     } else {

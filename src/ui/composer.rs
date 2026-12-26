@@ -244,7 +244,7 @@ pub fn sticker_suggest_keyword(draft: &str) -> Option<String> {
 
     // 2) Tách vế cuối sau dấu ngắt câu và chỉ xét cửa sổ 3 → 2 → 1 từ cuối cùng.
     let last_clause = raw
-        .rsplit(|c: char| matches!(c, '\n' | '.' | ',' | ';' | '!' | '?'))
+        .rsplit(['\n', '.', ',', ';', '!', '?'])
         .find(|seg| !seg.trim().is_empty())
         .unwrap_or(raw);
     let raw_words: Vec<&str> = last_clause
@@ -891,7 +891,7 @@ impl ComposerView {
                     });
                     sync_editor_decorations(
                         &store_in,
-                        &input,
+                        input,
                         &mut this.last_emoji_spans,
                         &this.had_editor_decorations,
                         cx,
@@ -1027,11 +1027,10 @@ impl ComposerView {
                     this.suggest_kw_last = None;
                     cx.notify();
                 }
-                AppEvent::FocusComposer if active_window => {
-                    if !store.read(cx).is_active_group_send_locked() {
+                AppEvent::FocusComposer if active_window
+                    && !store.read(cx).is_active_group_send_locked() => {
                         this.focus_draft(window, cx);
                     }
-                }
                 _ => {}
                 }
             },

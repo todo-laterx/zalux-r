@@ -4120,7 +4120,7 @@ impl SettingsModalView {
                                             .ok()
                                             .flatten();
                                             if let Some(dir) = picked {
-                                                let _ = cx.update(|cx| {
+                                                cx.update(|cx| {
                                                     apply_shell_patch(
                                                         &st,
                                                         json!({ "download_dir": dir }),

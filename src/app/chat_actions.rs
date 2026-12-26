@@ -452,8 +452,27 @@ pub fn load_me(store: Entity<AppStore>, cx: &mut App) {
             if !me.uid.is_empty() && s.my_uid.is_empty() {
                 s.my_uid = me.uid.clone();
             }
+            let sync_uid = if me.uid.is_empty() {
+                s.my_uid.clone()
+            } else {
+                me.uid.clone()
+            };
+            let sync_name = me.name.clone();
+            let sync_unread = s.unread_total();
+            let in_call = s.call_state.is_some() || s.group_call.is_some();
             s.me = me;
             cx.notify();
+            spawn_bg(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    system::profiles::sync_local_identity_and_status(
+                        &sync_uid,
+                        &sync_name,
+                        sync_unread,
+                        in_call,
+                    );
+                })
+                .await;
+            });
         });
     })
     .detach();

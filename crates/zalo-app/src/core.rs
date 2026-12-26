@@ -734,7 +734,8 @@ pub fn data_dir_from(
     Ok(base.join("me.zalo.lite.unofficial"))
 }
 
-pub fn default_data_dir() -> Result<PathBuf, String> {
+/// Thư mục dữ liệu gốc (không phụ thuộc `--profile`), nơi đặt `profiles.json` và `runtime/`.
+pub fn root_data_dir() -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
         if let Some(p) = std::env::var_os("APPDATA")
@@ -769,6 +770,15 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
     let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     data_dir_from(xdg, home)
+}
+
+/// Thư mục dữ liệu của hồ sơ đang hoạt động (`default` → `<root>`, hồ sơ phụ → `<root>/profiles/<id>`).
+pub fn default_data_dir() -> Result<PathBuf, String> {
+    let root = root_data_dir()?;
+    Ok(crate::profile::profile_data_dir(
+        &root,
+        crate::profile::active_profile_id(),
+    ))
 }
 
 #[cfg(test)]

@@ -392,7 +392,7 @@ impl ContactManagerModalView {
                     .cmp(&a.total_msgs)
                     .then_with(|| b.last_ts.cmp(&a.last_ts))
             }),
-            _ => out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            _ => out.sort_by_key(|a| a.name.to_lowercase()),
         }
         out
     }
@@ -473,7 +473,7 @@ impl ContactManagerModalView {
                     Ok(()) => {
                         ok_cnt += 1;
                         let id_rm = id.clone();
-                        let _ = store.update(cx, |s, cx| {
+                        store.update(cx, |s, cx| {
                             match action {
                                 BatchAction::DeleteChats => {
                                     s.threads.retain(|t| t.id != id_rm);
@@ -543,7 +543,7 @@ impl ContactManagerModalView {
                 }
                 cx.notify();
             });
-            let _ = store.update(cx, |s, cx| {
+            store.update(cx, |s, cx| {
                 let lang = s.lang();
                 let msg = if cancelled {
                     if lang.is_en() {

@@ -23,6 +23,9 @@ pub fn request_rebuild_menu() {
 
 static FOCUSED: AtomicBool = AtomicBool::new(true);
 static TRAY_ALIVE: AtomicBool = AtomicBool::new(false);
+/// `true` khi một tiến trình Zalux khác đang giữ biểu tượng System Tray dùng chung
+/// (giữ đúng 1 icon Tray gọn gàng cho mọi cửa sổ hồ sơ, đồng thời vẫn cho phép thu gọn xuống tray).
+static SHARED_TRAY_ALIVE: AtomicBool = AtomicBool::new(false);
 static INSTALLED_MS: AtomicI64 = AtomicI64::new(0);
 static EVENT_TX: std::sync::OnceLock<crate::system::EventTx> = std::sync::OnceLock::new();
 
@@ -51,6 +54,42 @@ pub fn request_show_main() {
             serde_json::json!({ "action": "show-main" }),
         ));
     }
+}
+
+pub fn request_quit() {
+    super::mark_quitting();
+    if let Some(tx) = EVENT_TX.get() {
+        let _ = tx.send((
+            "system-event".to_string(),
+            serde_json::json!({ "action": "quit" }),
+        ));
+    }
+}
+
+pub fn request_release_camera() {
+    if let Some(tx) = EVENT_TX.get() {
+        let _ = tx.send((
+            "system-event".to_string(),
+            serde_json::json!({ "action": "release-camera" }),
+        ));
+    }
+}
+
+/// Thông báo cho Tray Host (tại chỗ hoặc ở tiến trình hồ sơ đang giữ icon Tray duy nhất)
+/// làm mới badge chưa đọc và danh sách Tài khoản.
+pub fn notify_shared_state_changed() {
+    if TRAY_ALIVE.load(ORDERING) {
+        BADGE_DIRTY.store(true, ORDERING);
+        MENU_DIRTY.store(true, ORDERING);
+        tray_notify().notify_one();
+    } else {
+        platform::ping_tray_host();
+    }
+}
+
+/// Đánh thức vòng lặp tray khi tiến trình bắt đầu thoát để nhả khoá Tray Host ngay lập tức.
+pub fn wake_for_quit() {
+    tray_notify().notify_one();
 }
 
 pub fn request_open_thread(thread_id: String) {
@@ -93,7 +132,7 @@ pub fn window_focused() -> bool {
 }
 
 pub fn tray_available() -> bool {
-    TRAY_ALIVE.load(Ordering::SeqCst)
+    TRAY_ALIVE.load(Ordering::SeqCst) || SHARED_TRAY_ALIVE.load(Ordering::SeqCst)
 }
 
 fn note_tray_unavailable() {
@@ -388,7 +427,7 @@ pub fn tray_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
 #[allow(dead_code)]
 pub fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut bgra = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let a = px[3] as u32;
         let pm = |c: u8| ((c as u32 * a + 127) / 255) as u8;
         bgra.push(pm(px[2]));
@@ -406,16 +445,144 @@ mod platform {
     use tracing::warn;
 
     use super::{
-        BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, TRAY_ALIVE, TRAY_ICON_SIZE, badge_label,
-        bake_badge, menu_event_is_echo, note_installed, tray_icon_rgba, tray_notify, unread_total,
-        window_title,
+        BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, SHARED_TRAY_ALIVE, TRAY_ALIVE, TRAY_ICON_SIZE,
+        badge_label, bake_badge, menu_event_is_echo, note_installed, tray_icon_rgba, tray_notify,
+        unread_total, window_title,
     };
     use crate::i18n::{Lang, t};
-    use crate::system::{EventTx, window_state};
+    use crate::system::{EventTx, profiles, single_instance, window_state};
+
+    fn tray_host_socket_path() -> std::path::PathBuf {
+        single_instance::ipc_base_dir().join("zalux-r-tray-host.sock")
+    }
+
+    fn tray_host_lock_path() -> std::path::PathBuf {
+        single_instance::ipc_base_dir().join("zalux-r-tray-host.lock")
+    }
+
+    pub fn ping_tray_host() {
+        let _ = try_ping_tray_host();
+    }
+
+    fn try_ping_tray_host() -> bool {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let sock = tray_host_socket_path();
+        let Ok(mut stream) = UnixStream::connect(&sock) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+        if stream.write_all(b"REFRESH\n").is_err() {
+            return false;
+        }
+        let _ = stream.flush();
+        true
+    }
+
+    /// Chiếm khoá tệp kernel `tray-host.lock` (non-blocking) để chỉ duy nhất 1 tiến trình
+    /// được phép bind `zalux-r-tray-host.sock` và đăng ký DBus SNI tray — triệt tiêu hoàn toàn
+    /// race condition sinh 2 icon tray khi 2 hồ sơ khởi động cùng lúc.
+    pub(super) fn try_acquire_tray_host_lock_at(path: &std::path::Path) -> Option<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .ok()?;
+        match file.try_lock() {
+            Ok(()) => Some(file),
+            Err(_) => None,
+        }
+    }
+
+    /// Chờ kernel đánh thức ngay khi tiến trình Tray Host hiện tại nhả `tray-host.lock` (0% CPU/disk polling).
+    fn wait_for_tray_host_lock_at(path: std::path::PathBuf) -> Option<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .ok()?;
+        file.lock().ok()?;
+        Some(file)
+    }
+
+    /// Giữ đồng thời khoá kernel `tray-host.lock` và đường dẫn socket IPC của Tray Host.
+    /// `Drop::drop` xoá socket trước khi `_lock_file` được drop để tiến trình kế tiếp tiếp quản sạch.
+    struct TrayHostGuard {
+        _lock_file: std::fs::File,
+        socket_path: Option<std::path::PathBuf>,
+    }
+
+    impl Drop for TrayHostGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.socket_path.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    fn bind_tray_host_socket(lock_file: std::fs::File) -> TrayHostGuard {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+
+        let sock = tray_host_socket_path();
+        if sock.exists() {
+            let _ = std::fs::remove_file(&sock);
+        }
+        let Ok(listener) = UnixListener::bind(&sock) else {
+            return TrayHostGuard {
+                _lock_file: lock_file,
+                socket_path: None,
+            };
+        };
+        let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+        std::thread::Builder::new()
+            .name("zalux-tray-host-ipc".into())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if crate::system::is_quitting() {
+                        break;
+                    }
+                    let Ok(mut stream) = incoming else {
+                        continue;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                    let mut buf = [0u8; 32];
+                    let _ = stream.read(&mut buf);
+                    BADGE_DIRTY.store(true, ORDERING);
+                    MENU_DIRTY.store(true, ORDERING);
+                    tray_notify().notify_one();
+                }
+            })
+            .ok();
+        TrayHostGuard {
+            _lock_file: lock_file,
+            socket_path: Some(sock),
+        }
+    }
 
     fn rgba_to_argb32(rgba: &[u8]) -> Vec<u8> {
         let mut argb = Vec::with_capacity(rgba.len());
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             argb.push(px[3]);
             argb.push(px[0]);
             argb.push(px[1]);
@@ -485,12 +652,77 @@ mod platform {
             use ksni::menu::*;
             let settings = window_state::settings();
             let lang = Lang::from_code(&settings.lang);
-            vec![
+            let is_en = lang.is_en();
+            let items = profiles::snapshot_profiles(is_en);
+            let running_count = items.iter().filter(|p| p.is_running).count().max(1);
+            let can_add = items.len() < profiles::MAX_PROFILES;
+
+            let mut account_sub: Vec<ksni::MenuItem<Self>> = Vec::with_capacity(items.len() + 2);
+            for item in &items {
+                let mut label = if item.is_current {
+                    format!("● {}", item.name)
+                } else {
+                    item.name.clone()
+                };
+                if item.unread > 0 {
+                    label.push_str(&format!(" ({})", badge_label(item.unread)));
+                }
+                let target_id = item.id.clone();
+                account_sub.push(
+                    StandardItem {
+                        label,
+                        activate: Box::new(move |_this: &mut Self| {
+                            let id = target_id.clone();
+                            std::thread::spawn(move || {
+                                if let Err(err) = profiles::activate_or_launch_profile(&id) {
+                                    warn!("[tray] mở hồ sơ '{id}' thất bại: {err}");
+                                }
+                            });
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            account_sub.push(MenuItem::Separator);
+            let add_label = if can_add {
+                t(lang, "Thêm tài khoản mới", "Add new account").to_string()
+            } else {
+                t(
+                    lang,
+                    "Thêm tài khoản mới (Tối đa 3)",
+                    "Add new account (Max 3)",
+                )
+                .to_string()
+            };
+            account_sub.push(
+                StandardItem {
+                    label: add_label,
+                    enabled: can_add,
+                    activate: Box::new(|_this: &mut Self| {
+                        std::thread::spawn(|| {
+                            if let Err(err) = profiles::create_and_launch_new_profile() {
+                                warn!("[tray] tạo tài khoản mới thất bại: {err}");
+                            }
+                        });
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+
+            let mut menu_items: Vec<ksni::MenuItem<Self>> = vec![
                 StandardItem {
                     label: t(lang, "Mở Zalux", "Open Zalux").to_string(),
                     activate: Box::new(|this: &mut Self| {
                         this.emit(json!({ "action": "show-main" }));
                     }),
+                    ..Default::default()
+                }
+                .into(),
+                SubMenu {
+                    label: t(lang, "Tài khoản", "Accounts").to_string(),
+                    submenu: account_sub,
                     ..Default::default()
                 }
                 .into(),
@@ -503,22 +735,60 @@ mod platform {
                 }
                 .into(),
                 MenuItem::Separator,
-                StandardItem {
-                    label: t(lang, "Thoát", "Quit").to_string(),
-                    activate: Box::new(|this: &mut Self| {
-                        crate::system::mark_quitting();
-                        this.emit(json!({ "action": "quit" }));
-                        // Lưới an toàn: trên Wayland khi 0 cửa sổ đang mở, calloop có thể không
-                        // thoát ngay sau `cx.quit()`. Chờ ngắn cho App lưu hình học rồi thoát hẳn.
-                        std::thread::spawn(|| {
-                            std::thread::sleep(std::time::Duration::from_millis(350));
-                            std::process::exit(0);
-                        });
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            ]
+            ];
+
+            if running_count > 1 {
+                menu_items.push(
+                    StandardItem {
+                        label: t(lang, "Thoát cửa sổ này", "Quit this window").to_string(),
+                        activate: Box::new(|this: &mut Self| {
+                            crate::system::mark_quitting();
+                            this.emit(json!({ "action": "quit" }));
+                            std::thread::spawn(|| {
+                                std::thread::sleep(std::time::Duration::from_millis(350));
+                                std::process::exit(0);
+                            });
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+                menu_items.push(
+                    StandardItem {
+                        label: t(lang, "Thoát tất cả", "Quit all").to_string(),
+                        activate: Box::new(|this: &mut Self| {
+                            profiles::quit_all_other_profiles();
+                            crate::system::mark_quitting();
+                            this.emit(json!({ "action": "quit" }));
+                            std::thread::spawn(|| {
+                                std::thread::sleep(std::time::Duration::from_millis(350));
+                                std::process::exit(0);
+                            });
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            } else {
+                menu_items.push(
+                    StandardItem {
+                        label: t(lang, "Thoát", "Quit").to_string(),
+                        activate: Box::new(|this: &mut Self| {
+                            crate::system::mark_quitting();
+                            this.emit(json!({ "action": "quit" }));
+                            // Lưới an toàn: trên Wayland khi 0 cửa sổ đang mở, calloop có thể không
+                            // thoát ngay sau `cx.quit()`. Chờ ngắn cho App lưu hình học rồi thoát hẳn.
+                            std::thread::spawn(|| {
+                                std::thread::sleep(std::time::Duration::from_millis(350));
+                                std::process::exit(0);
+                            });
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            menu_items
         }
     }
 
@@ -527,39 +797,101 @@ mod platform {
         let Some((base_rgba, size)) = tray_icon_rgba(TRAY_ICON_SIZE) else {
             return;
         };
-        let tray = ZaluxTray {
-            base_rgba,
-            size,
-            unread: unread_total(),
-            event_tx,
-        };
         crate::app::tokio_rt().spawn(async move {
-            match tray.spawn().await {
-                Ok(handle) => {
-                    TRAY_ALIVE.store(true, ORDERING);
-                    note_installed();
-                    let notify = tray_notify();
-                    loop {
-                        notify.notified().await;
-                        let badge_dirty = BADGE_DIRTY.swap(false, ORDERING);
-                        let menu_dirty = MENU_DIRTY.swap(false, ORDERING);
-                        if badge_dirty || menu_dirty {
-                            let u = unread_total();
-                            if handle
-                                .update(move |t| {
-                                    t.unread = u;
-                                })
-                                .await
-                                .is_none()
-                            {
-                                super::note_tray_unavailable();
-                                break;
+            let notify = tray_notify();
+            let lock_path = tray_host_lock_path();
+            // Bầu chọn 1 Tray Host duy nhất bằng khoá tệp kernel (`tray-host.lock`):
+            // - Tiến trình chiếm được `try_lock()` mới được bind `zalux-r-tray-host.sock` và đăng ký SNI tray.
+            // - Các tiến trình hồ sơ khác lập tức chuyển sang follower (0 icon trùng) và chờ kernel đánh thức
+            //   qua `lock()` khi host thoát — không polling đĩa định kỳ khi nhàn rỗi.
+            let mut host_lock = try_acquire_tray_host_lock_at(&lock_path);
+            loop {
+                if crate::system::is_quitting() {
+                    return;
+                }
+                let Some(lock_file) = host_lock.take() else {
+                    SHARED_TRAY_ALIVE.store(true, ORDERING);
+                    // Báo cho Tray Host làm mới menu Tài khoản ngay khi hồ sơ phụ vừa mở
+                    // (thử lại ngắn vài nhịp nếu host vừa chiếm lock và đang bind socket).
+                    for _ in 0..5 {
+                        if try_ping_tray_host() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    }
+
+                    let lp = lock_path.clone();
+                    let mut take_over =
+                        tokio::task::spawn_blocking(move || wait_for_tray_host_lock_at(lp));
+                    let inherited = loop {
+                        tokio::select! {
+                            _ = notify.notified() => {
+                                if crate::system::is_quitting() {
+                                    return;
+                                }
+                                let _ = BADGE_DIRTY.swap(false, ORDERING);
+                                let _ = MENU_DIRTY.swap(false, ORDERING);
+                                ping_tray_host();
+                            }
+                            res = &mut take_over => {
+                                break res.ok().flatten();
                             }
                         }
+                    };
+                    if crate::system::is_quitting() {
+                        return;
                     }
-                }
-                Err(e) => {
-                    warn!("[shell] không thể đăng ký DBus SNI tray: {e}");
+                    if inherited.is_some() {
+                        host_lock = inherited;
+                        continue;
+                    }
+                    // Fallback hiếm gặp nếu không mở được tệp khoá trên hệ thống đọc-chỉ.
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    host_lock = try_acquire_tray_host_lock_at(&lock_path);
+                    continue;
+                };
+
+                let _host_guard = bind_tray_host_socket(lock_file);
+                SHARED_TRAY_ALIVE.store(false, ORDERING);
+                let tray = ZaluxTray {
+                    base_rgba: base_rgba.clone(),
+                    size,
+                    unread: profiles::total_unread_across_profiles(unread_total()),
+                    event_tx: event_tx.clone(),
+                };
+                match tray.spawn().await {
+                    Ok(handle) => {
+                        TRAY_ALIVE.store(true, ORDERING);
+                        note_installed();
+                        // Hoàn toàn event-driven: chỉ đọc trạng thái hồ sơ trên đĩa khi có tín hiệu
+                        // `BADGE_DIRTY`, `MENU_DIRTY` hoặc IPC `REFRESH` từ hồ sơ khác.
+                        loop {
+                            notify.notified().await;
+                            if crate::system::is_quitting() {
+                                break;
+                            }
+                            let badge_dirty = BADGE_DIRTY.swap(false, ORDERING);
+                            let menu_dirty = MENU_DIRTY.swap(false, ORDERING);
+                            if badge_dirty || menu_dirty {
+                                let u = profiles::total_unread_across_profiles(unread_total());
+                                if handle
+                                    .update(move |t| {
+                                        t.unread = u;
+                                    })
+                                    .await
+                                    .is_none()
+                                {
+                                    super::note_tray_unavailable();
+                                    break;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        warn!("[shell] không thể đăng ký DBus SNI tray: {e}");
+                        return;
+                    }
                 }
             }
         });
@@ -572,12 +904,18 @@ mod platform {
 
     use serde_json::json;
     use tracing::warn;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HWND, LPARAM, LRESULT, POINT, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
         DeleteObject,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, ReleaseMutex, SetEvent,
+        WaitForSingleObject,
+    };
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         Shell_NotifyIconW,
@@ -585,19 +923,19 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HICON,
-        HWND_MESSAGE, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
+        HWND_MESSAGE, ICONINFO, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
     };
 
     use super::{
-        BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, TRAY_ALIVE, badge_label, bake_badge,
-        base_icon_rgba, menu_event_is_echo, note_installed, rgba_to_premultiplied_bgra,
-        tray_icon_rgba, unread_total, window_title,
+        BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, SHARED_TRAY_ALIVE, TRAY_ALIVE, badge_label,
+        bake_badge, base_icon_rgba, menu_event_is_echo, note_installed,
+        rgba_to_premultiplied_bgra, tray_icon_rgba, unread_total, window_title,
     };
     use crate::i18n::{Lang, t};
-    use crate::system::{EventTx, window_state};
+    use crate::system::{EventTx, profiles, window_state};
 
     const WM_TRAYICON: u32 = WM_USER + 1;
     const TRAY_UID: u32 = 1;
@@ -605,6 +943,22 @@ mod platform {
     const CMD_SHOW_MAIN: usize = 1001;
     const CMD_SETTINGS: usize = 1002;
     const CMD_QUIT: usize = 1003;
+    const CMD_QUIT_ALL: usize = 1004;
+    const CMD_PROFILE_BASE: usize = 2000;
+    const CMD_ADD_ACCOUNT: usize = 2010;
+    const TRAY_HOST_MUTEX: &str = "Local\\ZaluxTrayHostMutex_v1";
+    const TRAY_REFRESH_EVENT: &str = "Local\\ZaluxTrayRefreshEvent_v1";
+
+    pub fn ping_tray_host() {
+        let name = wide_nul(TRAY_REFRESH_EVENT);
+        let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+        if !ev.is_null() {
+            unsafe {
+                let _ = SetEvent(ev);
+                let _ = CloseHandle(ev);
+            }
+        }
+    }
 
     /// Cỡ icon tray chuẩn của hệ thống theo DPI hiện hành (`SM_CXSMICON` — 16px
     /// logical nhân DPI scale). Cấp đúng cỡ này cho `Shell_NotifyIconW` thay vì
@@ -825,18 +1179,65 @@ mod platform {
     unsafe fn show_context_menu(hwnd: HWND) {
         let settings = window_state::settings();
         let lang = Lang::from_code(&settings.lang);
+        let is_en = lang.is_en();
+        let items = profiles::snapshot_profiles(is_en);
+        let running_count = items.iter().filter(|p| p.is_running).count().max(1);
+        let can_add = items.len() < profiles::MAX_PROFILES;
+
         let hmenu = CreatePopupMenu();
         if hmenu.is_null() {
             return;
         }
         let lbl_open = wide_nul(t(lang, "Mở Zalux", "Open Zalux"));
+        let lbl_accounts = wide_nul(t(lang, "Tài khoản", "Accounts"));
         let lbl_settings = wide_nul(t(lang, "Cài đặt", "Settings"));
-        let lbl_quit = wide_nul(t(lang, "Thoát", "Quit"));
 
         AppendMenuW(hmenu, MF_STRING, CMD_SHOW_MAIN, lbl_open.as_ptr());
+
+        let hsub = CreatePopupMenu();
+        if !hsub.is_null() {
+            for (idx, item) in items.iter().enumerate() {
+                let mut label = if item.is_current {
+                    format!("● {}", item.name)
+                } else {
+                    item.name.clone()
+                };
+                if item.unread > 0 {
+                    label.push_str(&format!(" ({})", badge_label(item.unread)));
+                }
+                let w = wide_nul(&label);
+                AppendMenuW(hsub, MF_STRING, CMD_PROFILE_BASE + idx, w.as_ptr());
+            }
+            AppendMenuW(hsub, MF_SEPARATOR, 0, ptr::null());
+            let add_lbl = wide_nul(if can_add {
+                t(lang, "Thêm tài khoản mới", "Add new account")
+            } else {
+                t(
+                    lang,
+                    "Thêm tài khoản mới (Tối đa 3)",
+                    "Add new account (Max 3)",
+                )
+            });
+            let flags = if can_add {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            AppendMenuW(hsub, flags, CMD_ADD_ACCOUNT, add_lbl.as_ptr());
+            AppendMenuW(hmenu, MF_POPUP, hsub as usize, lbl_accounts.as_ptr());
+        }
+
         AppendMenuW(hmenu, MF_STRING, CMD_SETTINGS, lbl_settings.as_ptr());
         AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-        AppendMenuW(hmenu, MF_STRING, CMD_QUIT, lbl_quit.as_ptr());
+        if running_count > 1 {
+            let lbl_quit_one = wide_nul(t(lang, "Thoát cửa sổ này", "Quit this window"));
+            let lbl_quit_all = wide_nul(t(lang, "Thoát tất cả", "Quit all"));
+            AppendMenuW(hmenu, MF_STRING, CMD_QUIT, lbl_quit_one.as_ptr());
+            AppendMenuW(hmenu, MF_STRING, CMD_QUIT_ALL, lbl_quit_all.as_ptr());
+        } else {
+            let lbl_quit = wide_nul(t(lang, "Thoát", "Quit"));
+            AppendMenuW(hmenu, MF_STRING, CMD_QUIT, lbl_quit.as_ptr());
+        }
 
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -856,12 +1257,36 @@ mod platform {
         match cmd {
             CMD_SHOW_MAIN => emit_action(json!({ "action": "show-main" })),
             CMD_SETTINGS => emit_action(json!({ "action": "open-settings" })),
+            CMD_ADD_ACCOUNT => {
+                std::thread::spawn(|| {
+                    if let Err(err) = profiles::create_and_launch_new_profile() {
+                        warn!("[tray] tạo tài khoản mới thất bại: {err}");
+                    }
+                });
+            }
             CMD_QUIT => {
                 crate::system::mark_quitting();
                 emit_action(json!({ "action": "quit" }));
                 std::thread::spawn(|| {
                     std::thread::sleep(std::time::Duration::from_millis(350));
                     std::process::exit(0);
+                });
+            }
+            CMD_QUIT_ALL => {
+                profiles::quit_all_other_profiles();
+                crate::system::mark_quitting();
+                emit_action(json!({ "action": "quit" }));
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    std::process::exit(0);
+                });
+            }
+            c if c >= CMD_PROFILE_BASE && c < CMD_PROFILE_BASE + items.len() => {
+                let id = items[c - CMD_PROFILE_BASE].id.clone();
+                std::thread::spawn(move || {
+                    if let Err(err) = profiles::activate_or_launch_profile(&id) {
+                        warn!("[tray] mở hồ sơ '{id}' thất bại: {err}");
+                    }
                 });
             }
             _ => {}
@@ -901,7 +1326,62 @@ mod platform {
         let _ = std::thread::Builder::new()
             .name("zalux-win32-tray".into())
             .spawn(move || unsafe {
-                let hinst = GetModuleHandleW(ptr::null());                let class_name = wide_nul("ZaluxTrayMessageWindow");
+                // Badge số chưa đọc trên nút taskbar của chính cửa sổ này (#138).
+                let taskbar = init_taskbar_list();
+                let mut overlay_icon: HICON = ptr::null_mut();
+                let mut overlay_hwnd_applied: usize = 0;
+                let mut overlay_label_applied = String::new();
+                sync_taskbar_overlay(
+                    &taskbar,
+                    &mut overlay_hwnd_applied,
+                    &mut overlay_label_applied,
+                    &mut overlay_icon,
+                    unread_total(),
+                );
+
+                // Bầu chọn 1 Tray Host duy nhất trên Windows: tiến trình chiếm được
+                // `Local\ZaluxTrayHostMutex_v1` mới đăng ký `Shell_NotifyIconW`.
+                // Các cửa sổ hồ sơ phụ chờ mutex và tự tiếp quản nếu host thoát.
+                let host_mutex_name = wide_nul(TRAY_HOST_MUTEX);
+                let host_mutex = CreateMutexW(ptr::null(), 0, host_mutex_name.as_ptr());
+                let refresh_name = wide_nul(TRAY_REFRESH_EVENT);
+                let refresh_ev = CreateEventW(ptr::null(), 0, 0, refresh_name.as_ptr());
+                let mut owns_mutex = false;
+                if !host_mutex.is_null() {
+                    loop {
+                        if crate::system::is_quitting() {
+                            CloseHandle(host_mutex);
+                            if !refresh_ev.is_null() {
+                                CloseHandle(refresh_ev);
+                            }
+                            if !overlay_icon.is_null() {
+                                DestroyIcon(overlay_icon);
+                            }
+                            return;
+                        }
+                        let r = WaitForSingleObject(host_mutex, 400);
+                        if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+                            owns_mutex = true;
+                            SHARED_TRAY_ALIVE.store(false, ORDERING);
+                            break;
+                        }
+                        SHARED_TRAY_ALIVE.store(true, ORDERING);
+                        let local_u = unread_total();
+                        sync_taskbar_overlay(
+                            &taskbar,
+                            &mut overlay_hwnd_applied,
+                            &mut overlay_label_applied,
+                            &mut overlay_icon,
+                            local_u,
+                        );
+                        if BADGE_DIRTY.swap(false, ORDERING) || MENU_DIRTY.swap(false, ORDERING) {
+                            ping_tray_host();
+                        }
+                    }
+                }
+
+                let hinst = GetModuleHandleW(ptr::null());
+                let class_name = wide_nul("ZaluxTrayMessageWindow");
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(wnd_proc),
                     hInstance: hinst,
@@ -926,10 +1406,22 @@ mod platform {
                 );
                 if hwnd.is_null() {
                     warn!("[shell] không tạo được cửa sổ ẩn Win32 tray");
+                    if owns_mutex {
+                        ReleaseMutex(host_mutex);
+                    }
+                    if !host_mutex.is_null() {
+                        CloseHandle(host_mutex);
+                    }
+                    if !refresh_ev.is_null() {
+                        CloseHandle(refresh_ev);
+                    }
+                    if !overlay_icon.is_null() {
+                        DestroyIcon(overlay_icon);
+                    }
                     return;
                 }
 
-                let mut current_unread = unread_total();
+                let mut current_unread = profiles::total_unread_across_profiles(unread_total());
                 let mut current_icon = create_hicon_32(&base_rgba, current_unread, size);
                 let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
                 nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -944,6 +1436,18 @@ mod platform {
                     if !current_icon.is_null() {
                         DestroyIcon(current_icon);
                     }
+                    if owns_mutex {
+                        ReleaseMutex(host_mutex);
+                    }
+                    if !host_mutex.is_null() {
+                        CloseHandle(host_mutex);
+                    }
+                    if !refresh_ev.is_null() {
+                        CloseHandle(refresh_ev);
+                    }
+                    if !overlay_icon.is_null() {
+                        DestroyIcon(overlay_icon);
+                    }
                     warn!("[shell] không thể đăng ký Win32 Shell_NotifyIconW");
                     return;
                 }
@@ -953,19 +1457,6 @@ mod platform {
                 note_installed();
                 SetTimer(hwnd, TIMER_SYNC_ID, 350, None);
 
-                // Badge số chưa đọc trên nút taskbar (#138); None khi COM/ITaskbarList3 unavailable.
-                let taskbar = init_taskbar_list();
-                let mut overlay_icon: HICON = ptr::null_mut();
-                let mut overlay_hwnd_applied: usize = 0;
-                let mut overlay_label_applied = String::new();
-                sync_taskbar_overlay(
-                    &taskbar,
-                    &mut overlay_hwnd_applied,
-                    &mut overlay_label_applied,
-                    &mut overlay_icon,
-                    current_unread,
-                );
-
                 let mut msg: MSG = core::mem::zeroed();
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     if msg.message == WM_TIMER && msg.wParam == TIMER_SYNC_ID {
@@ -974,8 +1465,18 @@ mod platform {
                         }
                         let badge_dirty = BADGE_DIRTY.swap(false, ORDERING);
                         let _ = MENU_DIRTY.swap(false, ORDERING);
-                        if badge_dirty {
-                            let next_unread = unread_total();
+                        let peer_ping = !refresh_ev.is_null()
+                            && WaitForSingleObject(refresh_ev, 0) == WAIT_OBJECT_0;
+                        if badge_dirty || peer_ping {
+                            let local_u = unread_total();
+                            sync_taskbar_overlay(
+                                &taskbar,
+                                &mut overlay_hwnd_applied,
+                                &mut overlay_label_applied,
+                                &mut overlay_icon,
+                                local_u,
+                            );
+                            let next_unread = profiles::total_unread_across_profiles(local_u);
                             if next_unread != current_unread {
                                 current_unread = next_unread;
                                 let next_icon = create_hicon_32(&base_rgba, current_unread, size);
@@ -989,13 +1490,6 @@ mod platform {
                                         DestroyIcon(prev_icon);
                                     }
                                 }
-                                sync_taskbar_overlay(
-                                    &taskbar,
-                                    &mut overlay_hwnd_applied,
-                                    &mut overlay_label_applied,
-                                    &mut overlay_icon,
-                                    current_unread,
-                                );
                             }
                         }
                     }
@@ -1011,6 +1505,15 @@ mod platform {
                 if !overlay_icon.is_null() {
                     DestroyIcon(overlay_icon);
                 }
+                if owns_mutex {
+                    ReleaseMutex(host_mutex);
+                }
+                if !host_mutex.is_null() {
+                    CloseHandle(host_mutex);
+                }
+                if !refresh_ev.is_null() {
+                    CloseHandle(refresh_ev);
+                }
             });
     }
 }
@@ -1019,6 +1522,8 @@ mod platform {
 mod platform {
     use super::EVENT_TX;
     use crate::system::EventTx;
+
+    pub fn ping_tray_host() {}
 
     pub fn install(event_tx: EventTx) {
         let _ = EVENT_TX.set(event_tx);
@@ -1279,5 +1784,27 @@ mod tests {
     fn menu_echo_gate_not_armed_before_install() {
         assert!(!menu_event_is_echo(0));
         assert!(!menu_event_is_echo(i64::MAX / 2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tray_host_lock_is_exclusive_and_allows_takeover_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalux-tray-lock-test-{}-{}",
+            std::process::id(),
+            crate::system::unix_ms()
+        ));
+        let lock_path = dir.join("zalux-r-tray-host.lock");
+        let first = platform::try_acquire_tray_host_lock_at(&lock_path)
+            .expect("first caller acquires tray-host.lock");
+        assert!(
+            platform::try_acquire_tray_host_lock_at(&lock_path).is_none(),
+            "concurrent second caller must fall back to follower"
+        );
+        drop(first);
+        let second = platform::try_acquire_tray_host_lock_at(&lock_path)
+            .expect("second caller can take over immediately after first drops");
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

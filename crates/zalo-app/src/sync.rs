@@ -1346,7 +1346,7 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                     }
                 };
                 if !matched {
-                    if !matches!(status, 6 | 7 | 8 | 9 | 10) {
+                    if !matches!(status, 6..=10) {
                         release_unknown_orphan_sid(core, sid);
                     }
                     continue;
@@ -2992,7 +2992,7 @@ async fn reprepare_stalled_sessions(core: &Arc<AppCore>, mgr: &Arc<SyncManager>)
                 let counts = sess.counts.clone();
                 let oldest = st.oldest.clone();
                 // Ghi nhận các partition đã nhận được dữ liệu để thanh tiến trình tăng trung thực.
-                for (k, _) in &round_to {
+                for k in round_to.keys() {
                     if counts.get(k).copied().unwrap_or(0) > 0 || oldest.contains_key(k) {
                         st.finished.insert(k.clone());
                     }

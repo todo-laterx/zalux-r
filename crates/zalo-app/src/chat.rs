@@ -1164,11 +1164,10 @@ impl AppCore {
         .flatten()?;
 
         let mut touched = touched_init;
-        if had_unresolved_sender && self.check_session_guard(&guard) {
-            if self.resolve_unknown_senders(Some(thread_id), 80).await > 0 {
+        if had_unresolved_sender && self.check_session_guard(&guard)
+            && self.resolve_unknown_senders(Some(thread_id), 80).await > 0 {
                 touched = true;
             }
-        }
         self.check_session_guard(&guard).then_some(touched)
     }
 
@@ -1821,7 +1820,7 @@ impl AppCore {
                                 .or_else(|| m.get("id"))
                                 .and_then(Value::as_str)
                             {
-                                if !u.is_empty() && u != "0" && u != me_uid && !ids.contains(&u.to_string()) {
+                                if !u.is_empty() && u != "0" && u != me_uid && !ids.iter().any(|i| i == u) {
                                     ids.push(u.to_string());
                                 }
                             }
@@ -2106,7 +2105,7 @@ impl AppCore {
                 json!({"react_list": react_list, "toid": thread_id}),
             )
         };
-        zalo_core::api::pc_post(&ctx, &parts.secret, &host, &path, &payload, Some(&parts.cookies))
+        zalo_core::api::pc_post(&ctx, &parts.secret, &host, path, &payload, Some(&parts.cookies))
             .await
             .map_err(|e| e.to_string())
     }
@@ -2387,7 +2386,7 @@ impl AppCore {
             }
         }
 
-        let use_single_forward = matches!(single_type, 1 | 2 | 3 | 4 | 5 | 6);
+        let use_single_forward = matches!(single_type, 1..=6);
         let mut last_resp = json!({"ok": true});
 
         if use_single_forward {
@@ -4246,7 +4245,7 @@ impl AppCore {
             return None;
         }
         // Link tải tệp trực tiếp (PDF/Office/Zip/Media...): giải mã tên tệp đẹp ngay lập tức.
-        if let Some(seg) = parsed.path_segments().and_then(|s| s.last()) {
+        if let Some(seg) = parsed.path_segments().and_then(|mut s| s.next_back()) {
             let low = seg.to_ascii_lowercase();
             let file_exts = [
                 ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".zip", ".rar", ".7z",
@@ -7142,7 +7141,7 @@ fn normalize_group_info_map(raw: &Value) -> std::collections::HashMap<String, Va
     ] {
         if let Some(map) = raw.pointer(pointer).and_then(Value::as_object) {
             for k in map.keys() {
-                out.insert(k.clone(), normalize_group_info(&raw, k));
+                out.insert(k.clone(), normalize_group_info(raw, k));
             }
             if !out.is_empty() {
                 return out;
@@ -8074,13 +8073,7 @@ pub(crate) fn embed_meta_in_content(
     let valid_prop = property_ext.filter(|p| !p.is_null());
     let valid_mentions: Option<Value> = mentions.and_then(|m| match m {
         Value::Array(a) if !a.is_empty() => Some(Value::Array(a.clone())),
-        Value::String(s) => serde_json::from_str::<Value>(s.trim()).ok().and_then(|v| {
-            if v.as_array().is_some_and(|a| !a.is_empty()) {
-                Some(v)
-            } else {
-                None
-            }
-        }),
+        Value::String(s) => serde_json::from_str::<Value>(s.trim()).ok().filter(|v| v.as_array().is_some_and(|a| !a.is_empty())),
         _ => None,
     });
 
@@ -8321,7 +8314,7 @@ pub(crate) fn parse_muted_ids(v: &Value, now_sec: i64) -> Vec<String> {
                     let start = parse_i64(obj.get("startTime").or_else(|| obj.get("start_time")))
                         .map(to_sec)
                         .unwrap_or(0);
-                    if dur < 0 || dur == 0 {
+                    if dur <= 0 {
                         true
                     } else if start > 0 {
                         start.saturating_add(dur) > ref_now
@@ -8548,7 +8541,7 @@ fn build_forward_payload(msg_type: &str, message: &Value) -> (&'static str, i64,
         params
             .get(k)
             .or_else(|| message.get(k))
-            .and_then(|v| val_string(v))
+            .and_then(val_string)
             .unwrap_or_default()
     };
     let action = sfield(&["action"]).to_ascii_lowercase();
@@ -8556,7 +8549,7 @@ fn build_forward_payload(msg_type: &str, message: &Value) -> (&'static str, i64,
         || matches!(kind.as_str(), "chat.contact" | "chat.vcard")
     {
         let desc: Value = serde_json::from_str(&sfield(&["description"])).unwrap_or(Value::Null);
-        let dstr = |k: &str| desc.get(k).and_then(|v| val_string(v)).unwrap_or_default();
+        let dstr = |k: &str| desc.get(k).and_then(val_string).unwrap_or_default();
         let pick = |a: String, b: String| if a.is_empty() || a == "0" { b } else { a };
         let qr = pick(dstr("qrCodeUrl"), pstr("qrCodeUrl"));
         let raw_uid = match message.get("params") {

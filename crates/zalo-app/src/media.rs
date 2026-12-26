@@ -468,11 +468,10 @@ impl AppCore {
 
         // Ghi cache đĩa atomic (lỗi ghi đĩa không làm fail việc hiển thị ảnh).
         let tmp_out = dir.join(format!("{key}-{}.bin.tmp", nonce()));
-        if tokio::fs::write(&tmp_out, &final_bytes).await.is_ok() {
-            if tokio::fs::rename(&tmp_out, &cache_path).await.is_err() {
+        if tokio::fs::write(&tmp_out, &final_bytes).await.is_ok()
+            && tokio::fs::rename(&tmp_out, &cache_path).await.is_err() {
                 let _ = tokio::fs::remove_file(&tmp_out).await;
             }
-        }
 
         Ok(final_bytes)
     }
@@ -972,9 +971,7 @@ impl AppCore {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if let Err(reason) = validate_media_content_type(dest_path, &ct) {
-            return Err(reason);
-        }
+        validate_media_content_type(dest_path, &ct)?;
 
         let tmp = parent.join(format!(".{}.part", nonce()));
         let file = tokio::fs::File::create(&tmp)
@@ -1064,7 +1061,7 @@ impl AppCore {
             }
         };
         if name_map.is_empty() {
-            return (0, precomputed_map.is_none().then(|| HashMap::new()));
+            return (0, precomputed_map.is_none().then(HashMap::new));
         }
         let files_root = self.account_files_dir();
         let now = SystemTime::now()
@@ -1960,7 +1957,7 @@ impl AppCore {
                         &resp,
                     );
                 }
-                return Ok(resp);
+                Ok(resp)
             }
             _ => {
                 let file_name = source_path
@@ -3219,11 +3216,11 @@ fn parse_wav_mono16(bytes: &[u8]) -> Result<(Vec<i16>, u32), String> {
     let raw = &bytes[start..end];
     let mut mono = Vec::with_capacity(raw.len() / (2 * channels as usize));
     if channels == 1 {
-        for c in raw.chunks_exact(2) {
+        for c in raw.as_chunks::<2>().0 {
             mono.push(i16::from_le_bytes([c[0], c[1]]));
         }
     } else {
-        for c in raw.chunks_exact(4) {
+        for c in raw.as_chunks::<4>().0 {
             let l = i16::from_le_bytes([c[0], c[1]]) as i32;
             let r = i16::from_le_bytes([c[2], c[3]]) as i32;
             mono.push(((l + r) / 2) as i16);

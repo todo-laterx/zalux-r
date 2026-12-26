@@ -574,15 +574,14 @@ pub fn parse_html_to_rich_paste(raw_html: &str) -> Option<ParsedRichPaste> {
                 out_text.push_str(&prefix);
             } else if is_block && !out_text.is_empty() && !out_text.ends_with('\n') {
                 out_text.push('\n');
-            } else if tag == "td" || tag == "th" {
-                if !out_text.is_empty()
+            } else if (tag == "td" || tag == "th")
+                && !out_text.is_empty()
                     && !out_text.ends_with('\n')
                     && !out_text.ends_with('\t')
                     && !out_text.ends_with(' ')
                 {
                     out_text.push_str("  ");
                 }
-            }
 
             let mut next_style = style_stack
                 .last()

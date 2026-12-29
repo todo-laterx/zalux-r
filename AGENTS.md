@@ -23,3 +23,9 @@ Chi tiết từng mảng quy chuẩn nằm trong thư mục `.agents/rules/` và
    cargo test -p zalo-app
    cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future
    ```
+
+## Quy trình làm việc với git worktree (bắt buộc cho AI agent)
+
+- Mỗi bản sửa/tính năng làm trên một nhánh mới tách từ `origin/main` trong một `git worktree` riêng; không sửa trực tiếp trên checkout chính và không push vào `main`.
+- Mở PR tham chiếu issue rõ ràng (`Fixes #N` / `Refs #N`, có phần Trước/Sau), bình luận vào issue khi đã sửa xong, rồi xoá worktree tạm.
+- Worktree mới phải dùng chung thư mục `target` của checkout chính để không phải build lại dependency/native build (`openssl-sys`, `libsqlite3-sys`…). Hook local `.git/hooks/post-checkout` tự ghi `.cargo/config.toml` trong worktree trỏ `target-dir` về `<repo-chính>/target` (file đã được thêm vào `.git/info/exclude`). Nếu worktree chưa có file này, chép `.cargo/config.toml` tương ứng hoặc đặt `CARGO_TARGET_DIR` về target của checkout chính.

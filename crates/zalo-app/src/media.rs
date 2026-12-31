@@ -661,6 +661,26 @@ impl AppCore {
         local_saved_path(&self.data_dir, title, href)
     }
 
+    /// Bản đã lưu trên máy của `url`, chỉ khi được lưu từ đúng hội thoại `thread_id`. Khác `saved_file`,
+    /// hàm này không dò theo tên (tệp trùng tên có thể thuộc hội thoại khác) và không trả đường dẫn kho
+    /// nội bộ của hội thoại khác, vì đường dẫn đó chứa id hội thoại (có thể đang ẩn, `[CRIT-05]`).
+    pub fn saved_file_in_thread(&self, thread_id: &str, url: &str) -> Option<String> {
+        if let Some(row) = self.db.lookup_local_file(&media_file_key(url)) {
+            if row.thread_id == thread_id {
+                return Some(row.local_path);
+            }
+        }
+        self.load_saved_file_records(&self.current_uid()?)
+            .remove(url)
+            .filter(|p| {
+                // So đường dẫn thật, vì thư mục dữ liệu có thể đi qua symlink. Không chắc thì từ chối.
+                match (Path::new(p).canonicalize(), self.data_dir.canonicalize()) {
+                    (Ok(file), Ok(store)) => !file.starts_with(store),
+                    _ => false,
+                }
+            })
+    }
+
     /// Đường dẫn file JSON lưu ánh xạ URL → bản đã lưu ngoài kho nội bộ (Save-As,
     /// Downloads, thư mục người dùng chọn, folder giải nén) theo từng tài khoản.
     /// `uid` tường minh để tác vụ nền không ghi nhầm tài khoản sau khi đăng xuất/đổi acc.
@@ -716,6 +736,15 @@ impl AppCore {
             crate::vault::set_file_mode_0600(&tmp);
             let _ = std::fs::rename(&tmp, &path);
         }
+    }
+
+    /// Đọc ảnh gốc đã có sẵn trong cache đĩa của tài khoản (xem `photo_raw`), không bao giờ gọi mạng.
+    pub fn cached_photo(&self, url: &str) -> Option<Vec<u8>> {
+        let dir = self.account_thumbs_dir();
+        [cache_key(url, 0), legacy_cache_key(url, 0)]
+            .iter()
+            .find_map(|k| std::fs::read(dir.join(format!("{k}-orig.bin"))).ok())
+            .filter(|b| !b.is_empty())
     }
 
     /// Tải ảnh gốc tối ưu tốc độ (zero re-encode cho JPEG/PNG/WebP/GIF/BMP) và lưu cache đĩa
@@ -5724,6 +5753,19 @@ mod tests {
             .saved_file("HopDong2026.pdf", cdn_url)
             .expect("phải liên kết ngay đường dẫn cục bộ");
         assert!(std::path::Path::new(&linked).is_file());
+
+        // Tra theo hội thoại: đúng hội thoại thì có, hội thoại khác (vd tin chuyển tiếp) thì không,
+        // kể cả khi URL đó còn được ghi nhớ trỏ vào kho nội bộ.
+        assert_eq!(core.saved_file_in_thread("t_partner", cdn_url).as_ref(), Some(&linked));
+        assert_eq!(core.saved_file_in_thread("t_other", cdn_url), None);
+        core.remember_saved_file_record("1000555", cdn_url, &linked);
+        assert_eq!(core.saved_file_in_thread("t_other", cdn_url), None);
+        let exported = std::env::temp_dir().join(format!("zalux-export-{}.pdf", std::process::id()));
+        std::fs::write(&exported, b"x").unwrap();
+        let exported_str = exported.to_string_lossy().to_string();
+        core.remember_saved_file_record("1000555", cdn_url, &exported_str);
+        assert_eq!(core.saved_file_in_thread("t_other", cdn_url), Some(exported_str));
+        let _ = std::fs::remove_file(&exported);
 
         // 2) `messages` lưu đúng tên tệp thật và `senderUid == me_uid` (không phải "Bạn" hay "[Tệp]").
         let hist = core.db.history("t_partner", None, None, 10).expect("history");

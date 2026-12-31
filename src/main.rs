@@ -13,6 +13,8 @@ mod api;
 mod app;
 mod emoji_shortcode;
 mod i18n;
+#[cfg(unix)]
+mod mcp;
 mod message_code;
 mod reaction;
 mod selftest;
@@ -982,6 +984,12 @@ fn configure_safe_stdio_log_windows() {
 }
 
 fn main() {
+    // Cầu nối stdio cho trợ lý AI: phải chạy trước khi stdout bị chuyển sang `app.log`, và không
+    // được đụng tới CSDL hay chốt single-instance của app đang mở.
+    #[cfg(unix)]
+    if mcp::shim::requested() {
+        std::process::exit(mcp::shim::run());
+    }
     // Cấu hình mimalloc (tắt THP dự phòng + purge_delay 50ms) trước mọi runtime/thread.
     app::media_cache::configure_allocator_options();
     // Khởi tạo hồ sơ cô lập (`--profile <id>`, tối đa 3 hồ sơ) NGAY TỪ ĐẦU trước khi mở log,
@@ -1024,6 +1032,12 @@ fn main() {
     // quay vòng 2 MB (trừ khi đặt `ZALUX_STDERR=1`) để dễ chẩn đoán sự cố mà không cần cửa sổ console.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,zbus=warn,ksni=warn,tract_core=warn,tract_onnx=warn,tract_hir=warn"));
+    // `rmcp` ghi nguyên nội dung tin nhắn ở mức debug/trace, nên luôn chặn dù `RUST_LOG` đặt mức nào.
+    #[cfg(unix)]
+    let filter = match "rmcp=warn".parse() {
+        Ok(directive) => filter.add_directive(directive),
+        Err(_) => filter,
+    };
     #[cfg(target_os = "windows")]
     {
         let use_file = std::env::var("ZALUX_STDERR").ok().as_deref() != Some("1")
@@ -1817,6 +1831,8 @@ fn main() {
         .detach();
         app::updater_actions::start_background_update_check(store.clone(), cx);
         ui::app_lock::start(store.clone(), cx);
+        #[cfg(unix)]
+        mcp::attach(&store, cx);
 
         // Mặc định đóng cửa sổ (nút X) thu gọn xuống khay hệ thống khi `minimize_to_tray` bật và
         // môi trường có tray; thoát hẳn khi người dùng tắt tuỳ chọn đó, bấm Ctrl+Q hoặc chọn "Thoát".

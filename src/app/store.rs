@@ -255,6 +255,8 @@ pub struct AppStore {
     pub group_link_preview: Option<GroupLinkPreviewState>,
     pub flash_ts: i64,
     pub shell_settings: ShellSettings,
+    /// Hội thoại đang cho trợ lý AI đọc (bản sao để vẽ giao diện; quyền thật nằm trong CSDL).
+    pub mcp_chats: HashSet<String>,
 
     // --- Hồ sơ & Điều hướng Rail/Sidebar ---
     pub me: api::MeProfile,
@@ -570,6 +572,7 @@ impl AppStore {
             group_link_preview: None,
             flash_ts: 0,
             shell_settings: settings.clone(),
+            mcp_chats: HashSet::new(),
             me: api::MeProfile::default(),
             person_card: None,
             avatar_menu_open: false,
@@ -1112,6 +1115,7 @@ impl AppStore {
         self.pin_matched_tids.clear();
 
         self.threads.clear();
+        self.mcp_chats.clear();
         self.wallpaper = Default::default();
         self.cleared_thread_ts.clear();
         self.active = None;

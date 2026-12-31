@@ -385,6 +385,8 @@ pub struct ShellSettings {
     /// Bật lọc ồn micro RNNoise khi gọi thoại/video (mặc định: bật).
     #[serde(default = "default_true")]
     pub call_noise_suppression: bool,
+    /// Riêng tư: cho trợ lý AI trên máy này đọc các hội thoại được chọn qua MCP (mặc định tắt).
+    pub mcp_enabled: bool,
     /// Zalux Studio · Phản hồi nhanh khi từ chối cuộc gọi đến.
     pub quick_reply_enabled: bool,
     /// Tối đa 5 câu trả lời mẫu.
@@ -487,6 +489,7 @@ impl Default for ShellSettings {
             hide_delivered: false,
             hide_seen: false,
             call_noise_suppression: true,
+            mcp_enabled: false,
             quick_reply_enabled: true,
             quick_replies: default_quick_replies(),
             quick_react_default: "/-heart".to_string(),
@@ -561,6 +564,7 @@ impl ShellSettings {
                 | "hide_delivered"
                 | "hide_seen"
                 | "call_noise_suppression"
+                | "mcp_enabled"
                 | "quick_reply_enabled"
                 | "allow_unencrypted_storage"
                 | "account_display_seen"
@@ -588,6 +592,7 @@ impl ShellSettings {
                         "hide_delivered" => out.hide_delivered = b,
                         "hide_seen" => out.hide_seen = b,
                         "call_noise_suppression" => out.call_noise_suppression = b,
+                        "mcp_enabled" => out.mcp_enabled = b,
                         "allow_unencrypted_storage" => out.allow_unencrypted_storage = b,
                         "account_display_seen" => out.account_display_seen = b,
                         "sidebar_collapsed" => out.sidebar_collapsed = b,
@@ -1625,6 +1630,7 @@ mod tests {
             hide_delivered: false,
             hide_seen: true,
             call_noise_suppression: false,
+            mcp_enabled: true,
             quick_reply_enabled: true,
             quick_replies: vec!["Đang bận".into()],
             quick_react_default: "/-heart".into(),
@@ -1665,7 +1671,7 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 46);
+        assert_eq!(obj.len(), 47);
         // 5 trường mới (S5) serialize/deserialize chuẩn.
         assert_eq!(v["screenshot_default_send"], false);
         assert_eq!(v["screenshot_show_loupe"], false);
@@ -1709,9 +1715,17 @@ mod tests {
         assert_eq!(v["hide_typing"], true);
         assert_eq!(v["hide_seen"], true);
         assert_eq!(v["call_noise_suppression"], false);
+        assert_eq!(v["mcp_enabled"], true);
         assert_eq!(v["quick_reply_enabled"], true);
         let back: ShellSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn mcp_is_off_until_user_opts_in() {
+        let old_file: ShellSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old_file.mcp_enabled);
+        assert!(old_file.merged_with_patch(&serde_json::json!({ "mcp_enabled": true })).mcp_enabled);
     }
 
     #[test]

@@ -49,6 +49,11 @@ qrcodegen = "1.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 ab_glyph = "0.2"
 
+# Cầu MCP (`src/mcp`) chỉ chạy qua Unix socket nên chưa kéo vào bản Windows.
+[target.'cfg(unix)'.dependencies]
+rmcp = { version = "3.16.0", default-features = false, features = ["server", "macros"] }
+tokio = { version = "1", features = ["net", "io-util"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["wayland", "x11"] }
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }

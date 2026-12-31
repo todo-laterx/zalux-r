@@ -50,6 +50,23 @@ pub fn current_session_gen() -> u64 {
     core().current_session_gen()
 }
 
+/// CSDL của tài khoản hiện tại, chỉ dành cho cầu MCP (`src/mcp`): nơi đó tự kiểm tra quyền từng
+/// hội thoại và không đi qua cache RAM của giao diện.
+#[cfg(unix)]
+pub fn mcp_db() -> &'static zalo_app::db::Db {
+    &core().db
+}
+
+#[cfg(unix)]
+pub fn mcp_saved_path(tid: &str, url: &str) -> Option<String> {
+    core().saved_file_in_thread(tid, url)
+}
+
+#[cfg(unix)]
+pub fn mcp_cached_photo(url: &str) -> Option<Vec<u8>> {
+    core().cached_photo(url)
+}
+
 pub fn wallpaper_db_gen() -> u64 {
     core().db.current_db_gen()
 }

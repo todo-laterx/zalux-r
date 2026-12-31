@@ -165,7 +165,8 @@ pub fn decode_hex(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+/// So sánh hai chuỗi byte trong thời gian không phụ thuộc vị trí khác nhau.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

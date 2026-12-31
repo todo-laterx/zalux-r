@@ -4838,6 +4838,8 @@ impl SettingsModalView {
                 },
             ))
             .child(account_seen_toggle);
+        #[cfg(unix)]
+        let shields_col = shields_col.child(self.render_mcp_section(lang, cfg, pal, cx));
 
         if is_wide {
             div()
@@ -4871,6 +4873,163 @@ impl SettingsModalView {
                 .child(status_strip)
                 .into_any_element()
         }
+    }
+
+    /// Trợ lý AI (MCP): công tắc, lệnh kết nối và danh sách hội thoại đang cho AI đọc.
+    #[cfg(unix)]
+    fn render_mcp_section(
+        &self,
+        lang: Lang,
+        cfg: &window_state::ShellSettings,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let st_toggle = self.store.clone();
+        let col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .child(section_title(t(lang, "Trợ lý AI", "AI assistant"), pal))
+            .child(toggle_row(
+                "set-mcp-enabled",
+                IconKind::Sparkles,
+                t(
+                    lang,
+                    "Cho trợ lý AI đọc tin nhắn (MCP)",
+                    "Let an AI assistant read messages (MCP)",
+                ),
+                t(
+                    lang,
+                    "Chỉ đọc hội thoại bạn chọn, không gửi được tin. Nội dung AI đọc sẽ được gửi tới nhà cung cấp AI bạn dùng",
+                    "Reads only the chats you choose and cannot send. What it reads is sent to the AI provider you use",
+                ),
+                cfg.mcp_enabled,
+                false,
+                pal,
+                move |v, window, cx| {
+                    apply_shell_patch(&st_toggle, json!({ "mcp_enabled": v }), Some(window), cx);
+                },
+            ));
+        if !cfg.mcp_enabled {
+            return col.into_any_element();
+        }
+
+        let st_copy = self.store.clone();
+        let st_renew = self.store.clone();
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(action_btn(
+                "mcp-copy",
+                t(lang, "Sao chép lệnh kết nối", "Copy connect command"),
+                true,
+                false,
+                pal,
+                move |_, cx| crate::mcp::copy_connect_command(&st_copy, false, cx),
+            ))
+            .child(action_btn(
+                "mcp-renew",
+                t(lang, "Đổi mã và sao chép", "Renew code and copy"),
+                false,
+                false,
+                pal,
+                move |_, cx| crate::mcp::copy_connect_command(&st_renew, true, cx),
+            ));
+
+        let mut chats: Vec<(String, Option<String>)> = {
+            let s = self.store.read(cx);
+            s.mcp_chats
+                .iter()
+                .filter_map(|id| {
+                    let thread = s.threads.iter().find(|th| &th.id == id);
+                    // Hội thoại ẩn không được lộ cả sự tồn tại trong Cài đặt (`[CRIT-05]`).
+                    if thread.is_some_and(|th| th.hidden) {
+                        return None;
+                    }
+                    Some((id.clone(), thread.map(|th| th.name.clone())))
+                })
+                .collect()
+        };
+        chats.sort_by(|a, b| (a.1.is_none(), &a.1, &a.0).cmp(&(b.1.is_none(), &b.1, &b.0)));
+
+        let hint = if chats.is_empty() {
+            t(
+                lang,
+                "AI chưa đọc được hội thoại nào. Bấm chuột phải vào hội thoại rồi chọn \"Cho AI đọc\"",
+                "AI cannot read any chat yet. Right-click a chat and choose \"Let AI read\"",
+            )
+        } else {
+            t(lang, "Hội thoại AI đọc được", "Chats AI can read")
+        };
+        let mut list = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.muted)
+                    .whitespace_normal()
+                    .child(hint),
+            );
+        for (id, name) in chats {
+            let st_remove = self.store.clone();
+            let missing = name.is_none();
+            let label = name.unwrap_or_else(|| {
+                t(
+                    lang,
+                    "Hội thoại không còn trong danh sách",
+                    "Chat no longer in the list",
+                )
+                .to_string()
+            });
+            list = list.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(13.0))
+                            .text_color(if missing { pal.muted } else { pal.text })
+                            .child(label),
+                    )
+                    .child(action_btn(
+                        SharedString::from(format!("mcp-remove-{id}")),
+                        t(lang, "Gỡ", "Remove"),
+                        false,
+                        true,
+                        pal,
+                        move |_, cx| {
+                            crate::mcp::set_chat_allowed(&st_remove, id.clone(), false, cx);
+                        },
+                    )),
+            );
+        }
+
+        col.child(
+            div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(12.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(actions)
+                .child(list),
+        )
+        .into_any_element()
     }
 
 #[allow(clippy::too_many_arguments)]

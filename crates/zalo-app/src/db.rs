@@ -1,5 +1,6 @@
 //! Kho lưu trữ SQLCipher cục bộ: lược đồ bảng, chỉ mục FTS5 tiếng Việt và truy vấn tin nhắn.
 
+pub mod digest;
 pub mod wallpaper;
 
 use std::path::{Path, PathBuf};
@@ -4941,6 +4942,37 @@ fn merge_call_content(old: &str, new: &str) -> String {
         query: &str,
         limit: usize,
     ) -> Result<Vec<Value>, String> {
+        if query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let my_gen = self
+            .search_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
+        self.search_messages_inner(thread_id, query, limit, Some(my_gen))
+    }
+
+    /// Tìm trong đúng một hội thoại cho tác vụ ngoài giao diện (MCP): không huỷ và không bị huỷ bởi
+    /// ô tìm kiếm người dùng đang gõ (`search_gen`), nên kết quả rỗng luôn nghĩa là không có tin khớp.
+    pub fn search_thread_detached(
+        &self,
+        thread_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        if thread_id.trim().is_empty() {
+            return Err("thiếu id hội thoại".into());
+        }
+        self.search_messages_inner(Some(thread_id), query, limit, None)
+    }
+
+    fn search_messages_inner(
+        &self,
+        thread_id: Option<&str>,
+        query: &str,
+        limit: usize,
+        my_gen: Option<u64>,
+    ) -> Result<Vec<Value>, String> {
         let q_raw = query.trim();
         let q = q_raw.to_lowercase();
         if q.is_empty() || limit == 0 {
@@ -4948,10 +4980,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
         }
         let cap = limit.min(200);
         let tid = thread_id.map(str::trim).filter(|s| !s.is_empty());
-        let my_gen = self
-            .search_gen
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-            .wrapping_add(1);
+        let superseded = || {
+            my_gen.is_some_and(|g| self.search_gen.load(std::sync::atomic::Ordering::Acquire) != g)
+        };
         let use_fts = self.fts_ready.load(std::sync::atomic::Ordering::Relaxed);
         let fts_terms = if use_fts {
             build_fts5_query(q_raw)
@@ -4969,7 +5000,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
 
         self.with_search(|conn| -> Result<Vec<Value>, String> {
             // Nếu người dùng đã gõ ký tự mới hơn trong lúc chờ lock -> huỷ ngay truy vấn cũ!
-            if self.search_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+            if superseded() {
                 return Ok(Vec::new());
             }
             let names = user_names_from_conn(conn);
@@ -5160,7 +5191,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                     .map_err(|e| e.to_string())?
             };
             while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-                if self.search_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                if superseded() {
                     return Ok(Vec::new());
                 }
                 let text = r.get::<_, Option<String>>(3).unwrap_or(None).unwrap_or_default();
@@ -8112,6 +8143,10 @@ fn merge_call_content(old: &str, new: &str) -> String {
             .map_err(|e| e.to_string())?;
         let _ = conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('delete-all')", []);
         let _ = conn.execute("DELETE FROM sqlite_sequence WHERE name='messages'", []);
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, lower(hex(randomblob(8))))",
+            [digest::NUMBERING_KEY],
+        );
         let _ = conn.execute(
             "UPDATE conversations SET last_text='', last_msg_type='', last_msg_id='',
                 last_cli_msg_id='', last_ts=0, unread=0",

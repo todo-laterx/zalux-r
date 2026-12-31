@@ -1276,11 +1276,14 @@ pub fn render_thread_context_menu(
         )
     };
 
+    // Hội thoại ẩn không bao giờ được đưa cho AI nên không hiện mục này.
+    let show_mcp = cfg!(unix) && !thread.hidden && store.read(cx).shell_settings.mcp_enabled;
+    let mcp_row = usize::from(show_mcp);
     let mw = 248.0;
-    let est_h = if labels.is_empty() { 340.0 } else { 408.0 };
+    let est_h = if labels.is_empty() { 340.0 } else { 408.0 } + mcp_row as f64 * 34.0;
     let (mx, my) = clamp_popover_pos(raw_x + 2.0, raw_y + 2.0, mw, est_h, vp);
 
-    let mute_row_idx = if labels.is_empty() { 3 } else { 5 };
+    let mute_row_idx = if labels.is_empty() { 3 } else { 5 } + mcp_row;
     let mute_sub_w = 224.0;
     let mute_sub_h = menu_h(4, 0);
     let (sub_x, sub_y, _) = clamp_submenu_pos(
@@ -1391,6 +1394,32 @@ pub fn render_thread_context_menu(
                     !has_unread,
                     cx,
                 );
+            },
+        ));
+    }
+
+    // Cho trợ lý AI đọc (MCP)
+    #[cfg(unix)]
+    if show_mcp {
+        let st = store.clone();
+        let tid_ai = tid.clone();
+        let allowed = store.read(cx).mcp_chats.contains(&tid);
+        panel = panel.child(ctx_row(
+            "tctx-mcp",
+            IconKind::Sparkles,
+            if allowed {
+                t(lang, "Ngừng cho AI đọc", "Stop AI reading")
+            } else {
+                t(lang, "Cho AI đọc", "Let AI read")
+            },
+            false,
+            false,
+            false,
+            pal,
+            Some(make_close_mute(store.clone())),
+            move |_, cx| {
+                close_thread_menu(&st, cx);
+                crate::mcp::set_chat_allowed(&st, tid_ai.clone(), !allowed, cx);
             },
         ));
     }

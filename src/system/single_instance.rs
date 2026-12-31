@@ -12,6 +12,204 @@
 use tracing::{debug, info};
 use zalo_app::profile::{DEFAULT_PROFILE_ID, active_profile_id};
 
+/// Tóm tắt gọn một hội thoại giữ **trong RAM** để CLI (`search` / `unread`) truy vấn
+/// qua IPC cục bộ mà không bao giờ ghi dữ liệu chat dạng rõ xuống đĩa.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CliThreadSummary {
+    pub id: String,
+    pub name: String,
+    pub alias: String,
+    pub kind: String,
+    pub unread: i64,
+    pub preview: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CliQueryResponse {
+    pub ok: bool,
+    pub results: Vec<CliThreadSummary>,
+}
+
+fn cli_threads_slot() -> &'static std::sync::RwLock<Vec<CliThreadSummary>> {
+    static SLOT: std::sync::OnceLock<std::sync::RwLock<Vec<CliThreadSummary>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+/// Cập nhật bản chụp danh sách hội thoại trong RAM cho các truy vấn CLI `search` / `unread`.
+pub fn update_cli_threads_snapshot(items: Vec<CliThreadSummary>) {
+    if let Ok(mut guard) = cli_threads_slot().write() {
+        *guard = items;
+    }
+}
+
+/// Lọc hội thoại trong RAM theo từ khóa (tên/biệt danh/ID) và giới hạn `limit`.
+pub fn query_cli_search(query: &str, limit: usize) -> Vec<CliThreadSummary> {
+    let q = query.trim().to_lowercase();
+    let max = limit.clamp(1, 50);
+    let Ok(guard) = cli_threads_slot().read() else {
+        return Vec::new();
+    };
+    guard
+        .iter()
+        .filter(|t| {
+            q.is_empty()
+                || t.name.to_lowercase().contains(&q)
+                || t.alias.to_lowercase().contains(&q)
+                || t.id.contains(&q)
+        })
+        .take(max)
+        .cloned()
+        .collect()
+}
+
+/// Lấy danh sách hội thoại có tin nhắn chưa đọc (`unread > 0`) trong RAM.
+pub fn query_cli_unread(limit: usize) -> Vec<CliThreadSummary> {
+    let max = limit.clamp(1, 50);
+    let Ok(guard) = cli_threads_slot().read() else {
+        return Vec::new();
+    };
+    guard
+        .iter()
+        .filter(|t| t.unread > 0)
+        .take(max)
+        .cloned()
+        .collect()
+}
+
+/// Gửi truy vấn `search` hoặc `unread` tới tiến trình Zalux đang chạy qua IPC cục bộ.
+pub fn send_query_to_profile(
+    profile_id: &str,
+    line: &str,
+) -> Result<Vec<CliThreadSummary>, String> {
+    #[cfg(unix)]
+    {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let sock_path = unix_socket_path_for(profile_id);
+        let mut stream = UnixStream::connect(&sock_path)
+            .map_err(|_| format!("Hồ sơ '{profile_id}' chưa chạy."))?;
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        stream
+            .write_all(format!("{}\n", line.trim()).as_bytes())
+            .map_err(|e| format!("Không gửi được lệnh IPC: {e}"))?;
+        let _ = stream.flush();
+        let mut resp = String::new();
+        stream
+            .read_to_string(&mut resp)
+            .map_err(|e| format!("Không đọc được phản hồi IPC: {e}"))?;
+        let parsed: CliQueryResponse = serde_json::from_str(resp.trim())
+            .map_err(|e| format!("Phản hồi IPC không hợp lệ: {e}"))?;
+        Ok(parsed.results)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let Some(addr) = read_windows_query_addr(profile_id) else {
+            return Err(format!("Hồ sơ '{profile_id}' chưa chạy."));
+        };
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+            .map_err(|_| format!("Hồ sơ '{profile_id}' chưa chạy."))?;
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        stream
+            .write_all(format!("{}\n", line.trim()).as_bytes())
+            .map_err(|e| format!("Không gửi được lệnh IPC: {e}"))?;
+        let _ = stream.flush();
+        let mut resp = String::new();
+        stream
+            .read_to_string(&mut resp)
+            .map_err(|e| format!("Không đọc được phản hồi IPC: {e}"))?;
+        let parsed: CliQueryResponse = serde_json::from_str(resp.trim())
+            .map_err(|e| format!("Phản hồi IPC không hợp lệ: {e}"))?;
+        Ok(parsed.results)
+    }
+}
+
+/// Xử lý một dòng truy vấn `SEARCH <limit> <query>` hoặc `UNREAD <limit>` thành JSON 1 dòng.
+fn handle_cli_query_line(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    let payload = if let Some(rest) = trimmed.strip_prefix("SEARCH ") {
+        let mut parts = rest.splitn(2, ' ');
+        let limit = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(10);
+        let query = parts.next().unwrap_or("");
+        CliQueryResponse {
+            ok: true,
+            results: query_cli_search(query, limit),
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("UNREAD") {
+        let limit = rest.trim().parse::<usize>().unwrap_or(20);
+        CliQueryResponse {
+            ok: true,
+            results: query_cli_unread(limit),
+        }
+    } else {
+        return None;
+    };
+    serde_json::to_string(&payload).ok()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_query_port_path(profile_id: &str) -> Option<std::path::PathBuf> {
+    let root = zalo_app::root_data_dir().ok()?;
+    Some(zalo_app::profile::profile_data_dir(&root, profile_id).join("cli-query.port"))
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_query_addr(profile_id: &str) -> Option<std::net::SocketAddr> {
+    let path = windows_query_port_path(profile_id)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let port: u16 = raw.trim().parse().ok()?;
+    Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+#[cfg(target_os = "windows")]
+fn start_windows_query_server(profile_id: &str) {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else {
+        return;
+    };
+    let Ok(local_addr) = listener.local_addr() else {
+        return;
+    };
+    if let Some(path) = windows_query_port_path(profile_id) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, local_addr.port().to_string());
+    }
+    let _ = std::thread::Builder::new()
+        .name(format!("zalux-cli-q-{profile_id}"))
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let cmd = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                if let Some(json) = handle_cli_query_line(cmd) {
+                    let _ = stream.write_all(format!("{json}\n").as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+}
+
 /// Lệnh điều khiển gửi tới một tiến trình hồ sơ Zalux đang chạy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileIpcCmd {
@@ -301,6 +499,85 @@ pub fn acquire_or_activate_with_link(link: Option<&str>) -> Option<InstanceGuard
     Some(guard)
 }
 
+/// Phân tích lệnh IPC `OPEN_THREAD <thread_id>`; trả về `thread_id` đã cắt khoảng
+/// trắng nếu hợp lệ, ngược lại `None`.
+pub fn parse_open_thread_command(raw: &str) -> Option<String> {
+    let id = raw.trim().strip_prefix("OPEN_THREAD ")?.trim();
+    if id.is_empty() || id.len() > 128 || id.chars().any(char::is_whitespace) {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+/// Gửi yêu cầu mở thẳng một hội thoại (`thread_id`) tới hồ sơ đang chạy.
+pub fn send_open_thread_to_profile(profile_id: &str, thread_id: &str) -> bool {
+    let clean = thread_id.trim();
+    if clean.is_empty() || clean.len() > 128 || clean.chars().any(char::is_whitespace) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let sock_path = unix_socket_path_for(profile_id);
+        let Ok(mut stream) = UnixStream::connect(&sock_path) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let line = format!("OPEN_THREAD {clean}\n");
+        if stream.write_all(line.as_bytes()).is_err() {
+            return false;
+        }
+        let _ = stream.flush();
+        true
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(path) = pending_thread_path(profile_id) {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let tmp = path.with_extension("txt.tmp");
+            if std::fs::write(&tmp, clean).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            }
+        }
+        send_command_to_profile(profile_id, ProfileIpcCmd::Show)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = (profile_id, clean);
+        false
+    }
+}
+
+/// Đường dẫn tệp chuyển tiếp `thread_id` trên Windows.
+#[cfg(target_os = "windows")]
+fn pending_thread_path(profile_id: &str) -> Option<std::path::PathBuf> {
+    let root = zalo_app::root_data_dir().ok()?;
+    Some(zalo_app::profile::profile_data_dir(&root, profile_id).join("pending-thread.txt"))
+}
+
+/// Đọc + xoá `thread_id` chờ trong `pending-thread.txt` nếu có và hợp lệ.
+#[cfg(target_os = "windows")]
+fn take_pending_thread(profile_id: &str) -> Option<String> {
+    let path = pending_thread_path(profile_id)?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let id = raw.trim();
+    if id.is_empty() || id.len() > 128 || id.chars().any(char::is_whitespace) {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
 /// Gửi lệnh điều khiển (`Show` / `Quit` / `ReleaseCamera`) tới một hồ sơ đang chạy.
 /// Trả `true` nếu kết nối và gửi tín hiệu thành công tới tiến trình đang sống.
 pub fn send_command_to_profile(profile_id: &str, cmd: ProfileIpcCmd) -> bool {
@@ -379,6 +656,11 @@ fn validated_open_link(cmd: &str) -> Option<String> {
 #[cfg(unix)]
 fn dispatch_ipc_command(raw: &str) {
     let cmd = raw.trim();
+    if let Some(thread_id) = parse_open_thread_command(cmd) {
+        super::tray::request_show_main();
+        super::tray::request_open_thread(thread_id);
+        return;
+    }
     if parse_open_link_command(cmd).is_some() {
         // Chỉ chuyển tiếp link mời nhóm đã chuẩn hoá (phòng thủ: tiến trình gửi
         // có thể bị giả mạo cục bộ) rồi mới đẩy tới luồng UI (#239).
@@ -495,11 +777,17 @@ fn acquire_unix(profile_id: &str, link: Option<&str>) -> Option<InstanceGuard> {
                     continue;
                 };
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-                // 512 byte để chứa trọn dòng `OPEN_LINK <url>` (#239, trước đây 64).
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+                // 512 byte để chứa trọn dòng `OPEN_LINK <url>` / `SEARCH <limit> <query>`.
                 let mut buf = [0u8; 512];
                 let n = stream.read(&mut buf).unwrap_or(0);
-                let cmd = std::str::from_utf8(&buf[..n]).unwrap_or("");
-                dispatch_ipc_command(cmd);
+                let cmd = std::str::from_utf8(&buf[..n]).unwrap_or("").trim();
+                if let Some(json) = handle_cli_query_line(cmd) {
+                    let _ = stream.write_all(format!("{json}\n").as_bytes());
+                    let _ = stream.flush();
+                } else {
+                    dispatch_ipc_command(cmd);
+                }
             }
         })
         .ok();
@@ -616,6 +904,7 @@ fn acquire_windows(profile_id: &str, link: Option<&str>) -> Option<InstanceGuard
     };
     let stop_name = to_wide(&stop_name_s);
     let ev_stop = unsafe { CreateEventW(ptr::null(), 0, 0, stop_name.as_ptr()) };
+    start_windows_query_server(profile_id);
     let ipc_thread = if !ev_show.is_null()
         && !ev_quit.is_null()
         && !ev_rel_cam.is_null()
@@ -641,6 +930,9 @@ fn acquire_windows(profile_id: &str, link: Option<&str>) -> Option<InstanceGuard
                     // Link mời nhóm chuyển tiếp qua pending-link.txt (#239).
                     if let Some(link) = take_pending_link(&profile_id_owned) {
                         super::tray::request_open_link(link);
+                    }
+                    if let Some(thread_id) = take_pending_thread(&profile_id_owned) {
+                        super::tray::request_open_thread(thread_id);
                     }
                 } else if r == WAIT_OBJECT_0 + 1 {
                     super::tray::request_quit();

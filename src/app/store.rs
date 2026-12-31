@@ -1597,6 +1597,24 @@ impl AppStore {
 
     pub fn sync_unread_badge(&self) {
         system::SystemManager::set_unread(self.unread_total());
+        let snapshot = self
+            .threads
+            .iter()
+            .take(500)
+            .map(|t| system::single_instance::CliThreadSummary {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                alias: t.alias.clone(),
+                kind: if t.group {
+                    "group".to_string()
+                } else {
+                    "user".to_string()
+                },
+                unread: t.unread,
+                preview: t.last.chars().take(120).collect(),
+            })
+            .collect();
+        system::single_instance::update_cli_threads_snapshot(snapshot);
     }
 
     pub fn downloaded_packs(&self) -> Vec<api::StickerPack> {

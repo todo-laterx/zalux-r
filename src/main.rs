@@ -11,6 +11,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod api;
 #[allow(dead_code)]
 mod app;
+mod cli;
 mod emoji_shortcode;
 mod i18n;
 mod message_code;
@@ -991,6 +992,10 @@ fn main() {
         std::process::exit(1);
     }
     system::profiles::install_media_handoff_hook();
+
+    if let Some(code) = cli::maybe_run_from_args() {
+        std::process::exit(code);
+    }
 
     // Chế độ kiểm tra API liên tục không cần mở GUI (`--api-check` / `--api-watch [giây]`
     // hoặc `ZALUX_API_CHECK=1` / `ZALUX_API_WATCH=60`).

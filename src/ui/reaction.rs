@@ -292,6 +292,10 @@ pub fn format_reaction_hover_lines(
     lines
 }
 
+fn use_colored_quick_reaction(code: &str, large: bool) -> bool {
+    !large && api::reaction_emoji(norm_icon(code)) == "❤️"
+}
+
 /// Dựng hàng pill cảm xúc tổng hợp (click mở `react_detail`, hover hiện nhanh danh sách người thả,
 /// có hiệu ứng pop 220ms) kèm nút thả nhanh góc dưới-phải bong bóng (click trái spam cảm xúc mặc định,
 /// chuột phải mở picker `react_for`).
@@ -467,8 +471,8 @@ pub fn render_reaction_pills(
         row = row.child(anim_pill);
     }
 
-    // Nút thả cảm xúc nhanh chỉ hiện khi rê chuột vào tin nhắn (hoặc trong lightbox) kể cả khi
-    // tin nhắn đã có reaction, và luôn dùng biểu tượng đơn sắc đồng nhất để tránh nhầm với pill đã thả.
+    // Nút thả cảm xúc nhanh hiện khi hover tin nhắn hoặc trong lightbox.
+    // Tim trên card chat giữ màu gốc; các icon khác và lightbox vẫn dùng bản đơn sắc.
     if can_react && (is_hovered || large) {
         let st_quick = store.clone();
         let st_ctx = store.clone();
@@ -482,13 +486,17 @@ pub fn render_reaction_pills(
         let btn_border = pal.border_strong;
 
         let quick_glyph = if large { 21.0 } else { 17.5 };
-        let quick_icon = render_monochrome_reaction_glyph_for_store(
-            store,
-            &quick_code,
-            quick_glyph,
-            pal.is_dark,
-            cx,
-        );
+        let quick_icon = if use_colored_quick_reaction(&quick_code, large) {
+            render_reaction_glyph_for_store(store, &quick_code, quick_glyph, cx)
+        } else {
+            render_monochrome_reaction_glyph_for_store(
+                store,
+                &quick_code,
+                quick_glyph,
+                pal.is_dark,
+                cx,
+            )
+        };
         let quick_btn = div()
             .id(btn_id)
             .size(px(quick_size))
@@ -697,6 +705,17 @@ impl Render for ReactionHoverTooltip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_reaction_heart_keeps_color_only_in_chat() {
+        for code in ["/-heart", "❤", "❤️", " /-heart "] {
+            assert!(use_colored_quick_reaction(code, false));
+            assert!(!use_colored_quick_reaction(code, true));
+        }
+        for code in ["/-strong", ":>", ":o", "unknown"] {
+            assert!(!use_colored_quick_reaction(code, false));
+        }
+    }
 
     #[test]
     fn mo_duoi_can_trai_cho_tin_den() {

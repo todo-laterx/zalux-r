@@ -844,15 +844,21 @@ impl AppCore {
                 }
             }
         }
-        // Gắn metadata người gửi tin cuối (`lastMine`, `lastSender`) theo lô trong 1 lần đọc WAL,
-        // tái sử dụng bảng `names` đã nạp thay vì truy vấn N+1 dưới khóa writer.
+        // Gắn metadata người gửi tin cuối (`lastMine`, `lastSender`) theo lô trên blocking pool
+        // để không chặn worker Tokio khi DB lớn.
         let meta_ids: Vec<String> = out
             .iter()
             .filter_map(|t| t.get("id").and_then(|x| x.as_str()).map(str::to_string))
             .filter(|id| !id.is_empty())
             .collect();
-        let sender_meta = self.db.latest_sender_meta_batch(&meta_ids, &names);
-        let my_msg_threads = self.db.threads_with_my_messages();
+        let db_meta = self.db.clone();
+        let (sender_meta, my_msg_threads) = tokio::task::spawn_blocking(move || {
+            let sm = db_meta.latest_sender_meta_batch(&meta_ids, &names);
+            let mm = db_meta.threads_with_my_messages();
+            (sm, mm)
+        })
+        .await
+        .unwrap_or_default();
         for t in out.iter_mut() {
             let id = t.get("id").and_then(|x| x.as_str()).unwrap_or("");
             let mut has_my_msg = my_msg_threads.contains(id);
@@ -869,7 +875,6 @@ impl AppCore {
                 t["hasMyMsg"] = json!(true);
             }
         }
-        self.db.shrink_memory();
         let unread_count = out
             .iter()
             .filter(|t| t.get("unread").and_then(|x| x.as_i64()).unwrap_or(0) > 0)

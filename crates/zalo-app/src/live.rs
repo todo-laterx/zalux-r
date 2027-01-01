@@ -274,6 +274,8 @@ async fn session_loop(
     let mut nreq = 0u32;
     let mut pending_queues: std::collections::HashMap<String, QueueReq> =
         std::collections::HashMap::new();
+    let mut empty_reaction_pages: std::collections::HashMap<(u16, u8), u32> =
+        std::collections::HashMap::new();
     let mut received = false;
     let mut cmd_open = true;
     let mut last_rx = Instant::now();
@@ -402,10 +404,26 @@ async fn session_loop(
                                 core.emit("chat-event", json!({ "type": "ws_reconnected" }));
                             }
                         }
-                        let next_page = next_queue_page(&mut pending_queues, &v, &mut nreq);
+                        let mut next_page = next_queue_page(&mut pending_queues, &v, &mut nreq);
                         // Lưu trang đã nhận trước khi gửi trang tiếp: nếu write
                         // lỗi vẫn giữ tin đã lưu và replay sau reconnect khử trùng.
-                        dispatch_chat(core, me_uid, &v);
+                        let stats = dispatch_chat(core, me_uid, &v);
+                        let hdr_cmd = v.get("cmd").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+                        let hdr_sub = v.get("subCmd").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+                        if should_stop_reaction_queue_early(
+                            &mut empty_reaction_pages,
+                            hdr_cmd,
+                            hdr_sub,
+                            stats,
+                        ) {
+                            if next_page.is_some() {
+                                eprintln!(
+                                    "[live] reaction queue cmd={hdr_cmd} sub={hdr_sub} dừng sớm sau {MAX_CONSECUTIVE_EMPTY_REACTION_PAGES} trang trùng liên tiếp (applied=0)"
+                                );
+                                next_page = None;
+                                pending_queues.remove(&format!("_q_{hdr_cmd}_{hdr_sub}"));
+                            }
+                        }
                         crate::sync::handle_ws_event(core, &v);
                         crate::call_engine::handle_ws_event(core, &v);
                         crate::group_engine::handle_ws_event(core, &v);
@@ -501,6 +519,34 @@ const MAX_MSG_QUEUE_PAGES: u32 = 150;
 /// Queue cảm xúc lịch sử (`cmd 610` 1-1 / `cmd 611` nhóm) chứa nhiều lượt thả cảm xúc nhỏ trên
 /// mọi nhóm/hội thoại nên cần trần phân trang rộng hơn để không bị cắt sớm sau khi đồng bộ mới.
 const MAX_REACTION_QUEUE_PAGES: u32 = 150;
+/// Nếu `cmd 610/611` trả liên tiếp nhiều trang có dữ liệu nhưng `applied == 0` (toàn bộ đã có trong
+/// SQLite từ phiên trước), dừng phân trang sớm thay vì kéo hết 150 trang gây bão I/O & log sau reconnect.
+const MAX_CONSECUTIVE_EMPTY_REACTION_PAGES: u32 = 3;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DispatchStats {
+    reaction_queue_total: usize,
+    reaction_queue_applied: usize,
+}
+
+fn should_stop_reaction_queue_early(
+    empty_streak: &mut std::collections::HashMap<(u16, u8), u32>,
+    ws_cmd: u16,
+    ws_sub: u8,
+    stats: DispatchStats,
+) -> bool {
+    if !matches!(ws_cmd, 610 | 611) || stats.reaction_queue_total == 0 {
+        return false;
+    }
+    let key = (ws_cmd, ws_sub);
+    if stats.reaction_queue_applied > 0 {
+        empty_streak.remove(&key);
+        return false;
+    }
+    let streak = empty_streak.entry(key).or_insert(0);
+    *streak = streak.saturating_add(1);
+    *streak >= MAX_CONSECUTIVE_EMPTY_REACTION_PAGES
+}
 /// Cửa sổ chống gửi trùng `first: true` khi cùng `(cmd, sub)` đang phân trang dở.
 const QUEUE_INFLIGHT_DEDUP_SECS: u64 = 15;
 
@@ -880,7 +926,8 @@ fn is_live_group_message_frame(ws_cmd: u64, v: &Value, data: &Value) -> bool {
 }
 
 /// Chuyển push WS thành sự kiện chat (tin mới, đã giao, đã xem, đang nhập).
-fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
+fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) -> DispatchStats {
+    let mut stats = DispatchStats::default();
     // Debug push thô: ZALUX_WS_DEBUG=1 → in shape event (cmd, keys, số lượng)
     // để soi vì sao push nhóm/khác không tới.
     if std::env::var_os("ZALUX_WS_DEBUG").is_some_and(|v| v == "1") {
@@ -945,7 +992,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
         }
     }
     let Some(data) = v.get("data") else {
-        return;
+        return stats;
     };
     let effective_me_uid: String = if !me_uid.trim().is_empty() {
         me_uid.trim().to_string()
@@ -959,7 +1006,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
         && !effective_me_uid.is_empty()
         && !core.db.matches_owner(&effective_me_uid)
     {
-        return;
+        return stats;
     }
     let me_global = core.db.setting("me_global").unwrap_or_default();
     let is_me = |uid: &str| -> bool {
@@ -1254,6 +1301,11 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                     }),
                 );
             }
+        }
+        if matches!(ws_cmd, 610 | 611) {
+            stats.reaction_queue_total = stats.reaction_queue_total.saturating_add(arr.len());
+            stats.reaction_queue_applied =
+                stats.reaction_queue_applied.saturating_add(applied_in_batch);
         }
         if matches!(ws_cmd, 610 | 611) || applied_in_batch > 0 {
             let more_flag = data
@@ -2063,6 +2115,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             }
         }
     }
+    stats
 }
 
 #[derive(Debug, Clone)]
@@ -4661,5 +4714,36 @@ mod tests {
 
         let missing = json!({"act_type": "file_done", "fileId": "x", "data": {}});
         assert_eq!(extract_file_done_fields(&missing), None);
+    }
+
+    #[test]
+    fn should_stop_reaction_queue_early_after_consecutive_duplicate_pages() {
+        let mut streak = std::collections::HashMap::new();
+        let dup = DispatchStats {
+            reaction_queue_total: 49,
+            reaction_queue_applied: 0,
+        };
+        let fresh = DispatchStats {
+            reaction_queue_total: 49,
+            reaction_queue_applied: 2,
+        };
+        let empty = DispatchStats {
+            reaction_queue_total: 0,
+            reaction_queue_applied: 0,
+        };
+
+        // Non-reaction cmd hoặc frame rỗng không bao giờ kích hoạt dừng sớm.
+        assert!(!should_stop_reaction_queue_early(&mut streak, 511, 0, dup));
+        assert!(!should_stop_reaction_queue_early(&mut streak, 611, 0, empty));
+
+        // 2 trang trùng liên tiếp chưa dừng; có trang mới sẽ reset bộ đếm.
+        assert!(!should_stop_reaction_queue_early(&mut streak, 611, 0, dup));
+        assert!(!should_stop_reaction_queue_early(&mut streak, 611, 0, dup));
+        assert!(!should_stop_reaction_queue_early(&mut streak, 611, 0, fresh));
+
+        // Đủ 3 trang trùng liên tiếp -> dừng sớm.
+        assert!(!should_stop_reaction_queue_early(&mut streak, 611, 0, dup));
+        assert!(!should_stop_reaction_queue_early(&mut streak, 611, 0, dup));
+        assert!(should_stop_reaction_queue_early(&mut streak, 611, 0, dup));
     }
 }

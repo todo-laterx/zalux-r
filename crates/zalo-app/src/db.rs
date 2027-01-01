@@ -642,13 +642,15 @@ fn open_connection_at_with_timeout(
         }
     }
 
-    // Tối ưu tốc độ đọc/ghi đồng thời + giữ page B-tree đã giải mã SQLCipher nóng trong RAM (12 MiB):
+    // Tối ưu tốc độ đọc/ghi đồng thời + giữ page B-tree đã giải mã SQLCipher nóng trong RAM (16 MiB)
+    // và giới hạn kích thước tệp `-wal` (32 MiB) để không phình tới ~1 GB sau các đợt đồng bộ lớn:
     let _ = conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA wal_autocheckpoint = 1000;
+         PRAGMA journal_size_limit = 33554432;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -12000;
+         PRAGMA cache_size = -16000;
          PRAGMA mmap_size = 0;
          PRAGMA busy_timeout = {busy_ms};"
     ));
@@ -2710,8 +2712,8 @@ impl Db {
         let trashed_hidden = load_trashed_or_hidden_from_conn(&conn);
         let fts_ready = load_fts_ready_from_conn(&conn);
         let partial_idx_ready = load_partial_idx_ready_from_conn(&conn);
-        let rc = open_read_connection_at(&path, db_key_hex, 8000);
-        let bg_rc = open_read_connection_at(&path, db_key_hex, 2000);
+        let rc = open_read_connection_at(&path, db_key_hex, 16000);
+        let bg_rc = open_read_connection_at(&path, db_key_hex, 8000);
         let sc = open_read_connection_at(&path, db_key_hex, 4000);
         let handles = collect_interrupt_handles(&conn, rc.as_ref(), bg_rc.as_ref(), sc.as_ref());
         Ok(Self {
@@ -2788,8 +2790,8 @@ impl Db {
         let trashed_hidden = load_trashed_or_hidden_from_conn(&conn);
         let fts_ready = load_fts_ready_from_conn(&conn);
         let partial_idx_ready = load_partial_idx_ready_from_conn(&conn);
-        let rc = open_read_connection_at(&path, db_key.as_deref(), 8000);
-        let bg_rc = open_read_connection_at(&path, db_key.as_deref(), 2000);
+        let rc = open_read_connection_at(&path, db_key.as_deref(), 16000);
+        let bg_rc = open_read_connection_at(&path, db_key.as_deref(), 8000);
         let sc = open_read_connection_at(&path, db_key.as_deref(), 4000);
         let handles = collect_interrupt_handles(&conn, rc.as_ref(), bg_rc.as_ref(), sc.as_ref());
         Ok(Self {
@@ -2949,8 +2951,8 @@ impl Db {
         let trashed_hidden = load_trashed_or_hidden_from_conn(&new_conn);
         let fts_ready = load_fts_ready_from_conn(&new_conn);
         let partial_idx_ready = load_partial_idx_ready_from_conn(&new_conn);
-        let new_rc = open_read_connection_at(&path, db_key.as_deref(), 8000);
-        let new_bg = open_read_connection_at(&path, db_key.as_deref(), 2000);
+        let new_rc = open_read_connection_at(&path, db_key.as_deref(), 16000);
+        let new_bg = open_read_connection_at(&path, db_key.as_deref(), 8000);
         let new_sc = open_read_connection_at(&path, db_key.as_deref(), 4000);
         let new_handles =
             collect_interrupt_handles(&new_conn, new_rc.as_ref(), new_bg.as_ref(), new_sc.as_ref());
@@ -3207,9 +3209,7 @@ impl Db {
                     let t_step = std::time::Instant::now();
                     match db.run_fts5_backfill_step(BATCH) {
                         Ok(true) => {
-                            if let Ok(conn) = db.lock() {
-                                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                            }
+                            db.checkpoint_wal_truncate();
                             eprintln!(
                                 "[db] FTS5 v2 index sẵn sàng ({}ms)",
                                 t0.elapsed().as_millis()
@@ -3236,6 +3236,19 @@ impl Db {
             .is_err()
         {
             self.fts_backfilling.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Thu gọn tệp `-wal` về 0 byte nếu kết nối ghi đang rảnh (`try_lock`, giới hạn chờ 250ms
+    /// để không bao giờ chặn UI hay luồng đọc dài). Khác với `PASSIVE`, `TRUNCATE` thực sự cắt nhỏ
+    /// tệp `-wal` trên đĩa sau các đợt đồng bộ/backfill lớn.
+    pub fn checkpoint_wal_truncate(&self) {
+        if let Ok(conn) = self.conn.try_lock() {
+            let _ = conn.execute_batch(
+                "PRAGMA busy_timeout = 250;
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 PRAGMA busy_timeout = 5000;",
+            );
         }
     }
 
@@ -6536,67 +6549,108 @@ fn merge_call_content(old: &str, new: &str) -> String {
         &self,
         friend_ids: &std::collections::HashSet<String>,
     ) -> usize {
+        // Quét chỉ đọc trên `bg_read_conn`, giới hạn 30 tin mới nhất mỗi hội thoại (đi qua
+        // `idx_messages_thread_ts_id`) thay vì full-scan toàn bảng `messages` nhiều GB dưới khoá ghi.
+        let (candidates, revert_ids) = self
+            .with_bg_read(|conn| {
+                let mut candidates: Vec<String> = Vec::new();
+                if let Ok(mut st) = conn.prepare(
+                    "SELECT c.id FROM conversations c
+                     WHERE c.conv_type IN ('unknown', 'user')
+                       AND (
+                           c.last_msg_type = 'chat.list.action'
+                           OR EXISTS (
+                               SELECT 1 FROM (
+                                   SELECT m.msg_type, m.content FROM messages m
+                                   WHERE m.thread_id = c.id
+                                   ORDER BY m.ts DESC, m.id DESC
+                                   LIMIT 30
+                               ) recent
+                               WHERE recent.content NOT LIKE '%zinstant.bankcard%'
+                                 AND (
+                                     recent.msg_type = 'chat.list.action'
+                                     OR recent.content LIKE '%l.a.header.only%'
+                                     OR recent.content LIKE '%zinstantdata_id%'
+                                     OR recent.content LIKE '%zinst-stc.zadn.vn%'
+                                     OR recent.content LIKE '%\"oaId\"%'
+                                     OR recent.content LIKE '%oa.zalo.me%'
+                                     OR recent.content LIKE '%\"bizId\"%'
+                                     OR recent.content LIKE '%broadcastId%'
+                                 )
+                           )
+                       )",
+                ) {
+                    if let Ok(iter) = st.query_map([], |r| r.get::<_, String>(0)) {
+                        for id in iter.flatten() {
+                            if !id.is_empty() && !friend_ids.contains(&id) {
+                                candidates.push(id);
+                            }
+                        }
+                    }
+                }
+                let mut revert_ids: Vec<String> = Vec::new();
+                if let Ok(mut st) = conn.prepare(
+                    "SELECT c.id FROM conversations c
+                     WHERE c.conv_type = 'oa'
+                       AND c.last_msg_type != 'chat.list.action'
+                       AND EXISTS (
+                           SELECT 1 FROM (
+                               SELECT m.content FROM messages m
+                               WHERE m.thread_id = c.id
+                               ORDER BY m.ts DESC, m.id DESC
+                               LIMIT 30
+                           ) recent
+                           WHERE recent.content LIKE '%zinstant.bankcard%'
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM (
+                               SELECT m.msg_type, m.content FROM messages m
+                               WHERE m.thread_id = c.id
+                               ORDER BY m.ts DESC, m.id DESC
+                               LIMIT 30
+                           ) recent
+                           WHERE recent.content NOT LIKE '%zinstant.bankcard%'
+                             AND (
+                                 recent.msg_type = 'chat.list.action'
+                                 OR recent.content LIKE '%l.a.header.only%'
+                                 OR recent.content LIKE '%\"oaId\"%'
+                                 OR recent.content LIKE '%oa.zalo.me%'
+                                 OR recent.content LIKE '%zinstantdata_id%'
+                             )
+                       )",
+                ) {
+                    if let Ok(iter) = st.query_map([], |r| r.get::<_, String>(0)) {
+                        for id in iter.flatten() {
+                            if !id.is_empty() {
+                                revert_ids.push(id);
+                            }
+                        }
+                    }
+                }
+                (candidates, revert_ids)
+            })
+            .unwrap_or_default();
+
+        if candidates.is_empty() && revert_ids.is_empty() {
+            return 0;
+        }
         let Ok(mut conn) = self.lock() else {
             return 0;
         };
-        let mut candidates: Vec<String> = Vec::new();
-        if let Ok(mut st) = conn.prepare(
-            "SELECT c.id FROM conversations c
-             WHERE c.conv_type IN ('unknown', 'user')
-               AND (
-                   c.last_msg_type = 'chat.list.action'
-                   OR EXISTS (
-                       SELECT 1 FROM messages m
-                       WHERE m.thread_id = c.id
-                         AND m.content NOT LIKE '%zinstant.bankcard%'
-                         AND (
-                             m.msg_type = 'chat.list.action'
-                             OR m.content LIKE '%l.a.header.only%'
-                             OR m.content LIKE '%zinstantdata_id%'
-                             OR m.content LIKE '%zinst-stc.zadn.vn%'
-                             OR m.content LIKE '%\"oaId\"%'
-                             OR m.content LIKE '%oa.zalo.me%'
-                             OR m.content LIKE '%\"bizId\"%'
-                             OR m.content LIKE '%broadcastId%'
-                         )
-                   )
-               )",
-        ) {
-            if let Ok(iter) = st.query_map([], |r| r.get::<_, String>(0)) {
-                for id in iter.flatten() {
-                    if !id.is_empty() && !friend_ids.contains(&id) {
-                        candidates.push(id);
-                    }
-                }
-            }
-        }
         let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         else {
             return 0;
         };
         // Sửa ngược các tài khoản cá nhân trước đó bị gắn nhầm 'oa' chỉ vì từng gửi thẻ ngân hàng.
-        let _ = tx.execute(
-            "UPDATE conversations SET conv_type = 'user'
-             WHERE conv_type = 'oa'
-               AND last_msg_type != 'chat.list.action'
-               AND EXISTS (
-                   SELECT 1 FROM messages m
-                   WHERE m.thread_id = conversations.id AND m.content LIKE '%zinstant.bankcard%'
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM messages m
-                   WHERE m.thread_id = conversations.id
-                     AND m.content NOT LIKE '%zinstant.bankcard%'
-                     AND (
-                         m.msg_type = 'chat.list.action'
-                         OR m.content LIKE '%l.a.header.only%'
-                         OR m.content LIKE '%\"oaId\"%'
-                         OR m.content LIKE '%oa.zalo.me%'
-                         OR m.content LIKE '%zinstantdata_id%'
-                     )
-               )",
-            [],
-        );
+        if !revert_ids.is_empty() {
+            if let Ok(mut st_rev) = tx.prepare_cached(
+                "UPDATE conversations SET conv_type = 'user' WHERE id = ?1 AND conv_type = 'oa'",
+            ) {
+                for id in revert_ids {
+                    let _ = st_rev.execute(rusqlite::params![id]);
+                }
+            }
+        }
         let mut updated = 0usize;
         if !candidates.is_empty() {
             if let Ok(mut st_upd) = tx.prepare_cached(
@@ -9510,15 +9564,14 @@ fn merge_call_content(old: &str, new: &str) -> String {
             })
             .unwrap_or((true, true, None));
         if already_done {
-            // Nếu WAL còn phình (> 16MB) → checkpoint PASSIVE không chặn luồng đọc.
+            // Nếu WAL còn phình (> 16MB) → checkpoint TRUNCATE với busy_timeout ngắn (250ms)
+            // để thực sự cắt nhỏ tệp `-wal` trên đĩa (PASSIVE không thu gọn kích thước tệp).
             if let Some(ref bp) = db_path_opt {
                 let wal_sz = std::fs::metadata(format!("{}-wal", bp.display()))
                     .map(|m| m.len())
                     .unwrap_or(0);
                 if wal_sz > 16 * 1024 * 1024 {
-                    if let Ok(conn) = self.conn.try_lock() {
-                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                    }
+                    self.checkpoint_wal_truncate();
                 }
             }
             return None;
@@ -9631,10 +9684,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('db_opt_v2', '1')",
                 [],
             );
-            let _ = conn.execute_batch(
-                "PRAGMA wal_checkpoint(PASSIVE); PRAGMA analysis_limit = 1000; PRAGMA optimize;",
-            );
+            let _ = conn.execute_batch("PRAGMA analysis_limit = 1000; PRAGMA optimize;");
         }
+        self.checkpoint_wal_truncate();
 
         let after_bytes = measure(&db_path_opt);
         Some((before_bytes, after_bytes))
@@ -14766,5 +14818,32 @@ mod tests {
         let remaining = db.list_hidden_or_trashed_messages(50);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["msg_id"], "m_ht");
+    }
+
+    #[test]
+    fn checkpoint_wal_truncate_shrinks_wal_file_to_zero() {
+        let dir = TempDir::new("wal_truncate");
+        let db = Db::open(&dir.0).expect("open");
+        for i in 0..50 {
+            db.cache_message(
+                "t_wal",
+                "me",
+                "Me",
+                &format!("payload {i} {}", "x".repeat(256)),
+                1_700_000_000_000 + i,
+                Some(&format!("m_{i}")),
+                None,
+                "webchat",
+                "",
+            );
+        }
+        let wal_path = dir.0.join("zalo-lite.db-wal");
+        let before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(before > 0, "WAL phải có dữ liệu trước khi checkpoint");
+
+        db.checkpoint_wal_truncate();
+
+        let after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(after, 0, "checkpoint_wal_truncate phải cắt nhỏ tệp -wal về 0 byte");
     }
 }

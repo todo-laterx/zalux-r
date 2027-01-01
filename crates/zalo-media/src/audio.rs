@@ -44,8 +44,6 @@ pub(crate) fn spawn_pulse_capture(input: &str) -> Option<Child> {
             "nobuffer",
             "-flags",
             "low_delay",
-            "-thread_queue_size",
-            "2048",
             "-probesize",
             "32",
             "-analyzeduration",
@@ -84,8 +82,6 @@ fn pulse_playback_args(output: &str) -> Vec<&str> {
         "nobuffer",
         "-flags",
         "low_delay",
-        "-thread_queue_size",
-        "2048",
         "-probesize",
         "32",
         "-analyzeduration",
@@ -2732,6 +2728,7 @@ mod tests {
         let named = pulse_playback_args("headset_sink");
         assert!(named.windows(2).any(|w| w == ["-device", "headset_sink"]));
         assert_eq!(named.last(), Some(&"Zalux"));
+        assert!(!named.contains(&"-thread_queue_size"));
         assert!(!pulse_playback_args("default").contains(&"-device"));
     }
 
